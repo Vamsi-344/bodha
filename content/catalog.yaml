@@ -1,0 +1,43 @@
+apiVersion: bodha.io/v1alpha1
+challenges:
+  - id: dsa-binary-search
+    version: 1
+    domain: dsa
+    title: Find a target in a sorted array
+    lesson: >-
+      Binary search works by keeping a range of possible positions in a sorted array.
+      Compare the target with the middle value; if it is smaller, discard the middle
+      and everything after it, otherwise discard the middle and everything before it.
+      Stop when the target is found or no candidates remain. Try an empty array,
+      a single item, and targets at either end before thinking about speed.
+    prerequisites: []
+  - id: dsa-boundary-search
+    version: 1
+    domain: dsa
+    title: Find the first matching position
+    lesson: >-
+      When duplicates exist, finding any match is not enough. Keep a candidate answer
+      when the middle value matches, then continue searching the left part for an
+      earlier match. Check an array with all equal values, a missing target, and a
+      match at index zero. Write down what each bound means before updating it.
+    prerequisites: [dsa-binary-search]
+  - id: go-validation
+    version: 1
+    domain: go
+    title: Validate a user request
+    lesson: >-
+      A request handler should decode input and check required fields before storing
+      anything. For a user creation endpoint, reject malformed JSON and missing or
+      blank names with a clear client error. Return a success status only after the
+      resource is created; do not reveal internal error details in the response.
+    prerequisites: []
+  - id: go-status
+    version: 1
+    domain: go
+    title: Return useful HTTP responses
+    lesson: >-
+      Status codes tell a client what happened. A successful resource creation can
+      return 201, while invalid request data can return 400. Set the content type
+      before writing a JSON body and keep the error shape consistent. Test both the
+      response code and the body rather than relying on console output.
+    prerequisites: [go-validation]

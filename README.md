@@ -6,7 +6,7 @@ Bodha is an early-stage, invite-only technical learning platform for the Sarvam 
 
 The Day 1 foundation includes invite registration, password authentication, PostgreSQL-backed sessions and learning paths, a short diagnostic, and a Next.js catalog and dashboard. A Go Sarvam client has offline contract tests; minimal live chat, speech-to-text and text-to-speech smoke calls succeeded with an authorized account. The mentor UI, budgets, speech duration checks and provider endpoints are not yet connected to the app.
 
-Labs, terminal, deterministic grading, adaptive recommendations and Kubernetes are **not available**. The catalog contains short original lesson summaries, not complete exercises. Diagnostic answers are recorded but do not yet change the path. This is local development software, not a production or public-compute deployment.
+Labs, terminal, deterministic grading, adaptive recommendations and Kubernetes are **not available**. The strict YAML catalog contains short original lessons, not complete exercises. Diagnostic answers are recorded but do not yet change the path. This is local development software, not a production or public-compute deployment.
 
 ## Run locally
 

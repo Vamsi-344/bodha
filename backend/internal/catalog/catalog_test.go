@@ -28,3 +28,18 @@ func TestLoad(t *testing.T) {
 		})
 	}
 }
+
+func TestStrictYAML(t *testing.T) {
+	valid := "apiVersion: bodha.io/v1alpha1\nchallenges:\n  - id: one\n    version: 1\n    domain: dsa\n    title: One\n    lesson: Learn\n    prerequisites: []\n"
+	if _, err := Load(strings.NewReader(valid)); err != nil {
+		t.Fatal(err)
+	}
+	for _, input := range []string{
+		strings.Replace(valid, "    title: One", "    unknown: true\n    title: One", 1),
+		strings.Replace(valid, "    title: One", "    title: One\n    title: Two", 1),
+	} {
+		if _, err := Load(strings.NewReader(input)); err == nil {
+			t.Fatal("expected strict YAML decoding to reject invalid fields")
+		}
+	}
+}

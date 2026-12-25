@@ -25,7 +25,7 @@ func main() {
 	if !secure && origin != "http://localhost:3000" && origin != "http://127.0.0.1:3000" {
 		log.Fatal("development origin must be localhost")
 	}
-	f, err := os.Open("../content/catalog.json")
+	f, err := os.Open("../content/catalog.yaml")
 	if err != nil {
 		log.Fatal(err)
 	}

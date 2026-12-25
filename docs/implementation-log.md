@@ -28,3 +28,11 @@ Complete Day 1: implement strict YAML manifests and persistence, PostgreSQL migr
 - Created public GitHub repository `Vamsi-344/bodha`. No cloud database or deployment was created. The local Docker database is for development only.
 - Remaining Day 1 gaps: versioned YAML manifests and persisted catalog hashes; full diagnostic-driven personalization; fuller lessons; robust versioned migration tooling; broader auth/expiry and provider failure tests; API request IDs and production deployment hardening. The Sarvam client is not exposed to the frontend, and per-user/global budget enforcement is not implemented. Do not expose this app publicly in its current state.
 - Remaining later milestones: actual restricted lab runtime, terminal/editor, authoritative grading, evidence and recommendations, voice UI and optional gated Kubernetes. No claim that the five-day product is complete.
+
+## Day 1 verification follow-up
+
+- Submitted the Sarvam leaderboard update for `sethuvamsikrishna@gmail.com` with the public repository and the three products actually exercised. The site confirmed receipt and says the update awaits review. This is not the final submission.
+- GitHub verified the initial SSH-signed commit as Vamsi Krishna Sethu (`sethuvamsikrishna@gmail.com`).
+- Replaced the preliminary JSON catalog with strict YAML, expanded the four original lesson summaries, and added duplicate/unknown field coverage. Catalog version hashes and immutable database catalog records still need implementation.
+- Added atomic session rotation on login and integration coverage for invalid credentials, rotation and expiration; added malformed-response and canceled-request provider tests. The disposable PostgreSQL integration suite and `go vet ./...` pass.
+- Vercel and Supabase account inspection found no existing Bodha project. No cloud deployment or database was provisioned. A production-capable architecture, full path personalization, operational provider limits and the remaining features noted above are still required.

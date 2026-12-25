@@ -71,3 +71,19 @@ func TestErrors(t *testing.T) {
 		t.Fatal("expected invalid audio")
 	}
 }
+
+func TestMalformedAndCanceledRequests(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`not-json`))
+	}))
+	defer srv.Close()
+	client := Client{BaseURL: srv.URL, APIKey: "test"}
+	if _, err := client.Chat(context.Background(), "hello"); err == nil {
+		t.Fatal("expected malformed response to fail")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := client.Chat(ctx, "hello"); err == nil {
+		t.Fatal("expected canceled request to fail")
+	}
+}

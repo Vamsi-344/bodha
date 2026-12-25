@@ -194,8 +194,20 @@ func (s *Server) login(c *gin.Context) {
 		fail(c, 500, "INTERNAL", "Could not create session")
 		return
 	}
-	_, e = s.DB.Exec(c, "INSERT INTO sessions(token_hash,user_id,csrf_hash,expires_at) VALUES($1,$2,$3,now()+interval '1 day')", auth.HashToken(sess), id, auth.HashToken(csrf))
+	tx, e := s.DB.Begin(c)
 	if e != nil {
+		fail(c, 503, "DATABASE_UNAVAILABLE", "Could not create session")
+		return
+	}
+	defer tx.Rollback(c)
+	if old, err := c.Cookie("bodha_session"); err == nil {
+		if _, e = tx.Exec(c, "UPDATE sessions SET revoked_at=now() WHERE token_hash=$1", auth.HashToken(old)); e != nil {
+			fail(c, 503, "DATABASE_UNAVAILABLE", "Could not create session")
+			return
+		}
+	}
+	_, e = tx.Exec(c, "INSERT INTO sessions(token_hash,user_id,csrf_hash,expires_at) VALUES($1,$2,$3,now()+interval '1 day')", auth.HashToken(sess), id, auth.HashToken(csrf))
+	if e != nil || tx.Commit(c) != nil {
 		fail(c, 503, "DATABASE_UNAVAILABLE", "Could not create session")
 		return
 	}

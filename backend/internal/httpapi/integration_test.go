@@ -48,7 +48,7 @@ func TestIntegration(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	f, e := os.Open("../../../content/catalog.json")
+	f, e := os.Open("../../../content/catalog.yaml")
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -133,5 +133,29 @@ func TestIntegration(t *testing.T) {
 	}
 	if w = request("GET", "/api/v1/me", nil, owner, "", ""); w.Code != 401 {
 		t.Fatalf("revoked session: %d", w.Code)
+	}
+	credentials := map[string]string{"email": "owner@example.test", "password": "wrong password"}
+	if w = request("POST", "/api/v1/auth/login", credentials, nil, "", "http://localhost:3000"); w.Code != 401 {
+		t.Fatalf("invalid credentials: %d", w.Code)
+	}
+	credentials["password"] = "a long enough password"
+	w = request("POST", "/api/v1/auth/login", credentials, nil, "", "http://localhost:3000")
+	if w.Code != 200 {
+		t.Fatalf("login: %d %s", w.Code, w.Body)
+	}
+	newCookies := w.Result().Cookies()
+	w = request("POST", "/api/v1/auth/login", credentials, newCookies, "", "http://localhost:3000")
+	if w.Code != 200 {
+		t.Fatalf("rotate session: %d", w.Code)
+	}
+	rotated := w.Result().Cookies()
+	if w = request("GET", "/api/v1/me", nil, newCookies, "", ""); w.Code != 401 {
+		t.Fatalf("old session after rotation: %d", w.Code)
+	}
+	if _, e = db.Exec(ctx, "UPDATE sessions SET expires_at=now()-interval '1 second' WHERE user_id=(SELECT id FROM users WHERE email=$1)", "owner@example.test"); e != nil {
+		t.Fatal(e)
+	}
+	if w = request("GET", "/api/v1/me", nil, rotated, "", ""); w.Code != 401 {
+		t.Fatalf("expired session: %d", w.Code)
 	}
 }

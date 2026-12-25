@@ -1,9 +1,0 @@
-{
-  "apiVersion": "bodha.io/v1alpha1",
-  "challenges": [
-    {"id":"dsa-binary-search","version":1,"domain":"dsa","title":"Find a target in a sorted array","lesson":"Track the remaining search interval and examine how its bounds change.","prerequisites":[]},
-    {"id":"dsa-boundary-search","version":1,"domain":"dsa","title":"Find the first matching position","lesson":"Use interval boundaries to find the first occurrence among duplicates.","prerequisites":["dsa-binary-search"]},
-    {"id":"go-validation","version":1,"domain":"go","title":"Validate a user request","lesson":"Validate incoming JSON before creating a resource.","prerequisites":[]},
-    {"id":"go-status","version":1,"domain":"go","title":"Return useful HTTP responses","lesson":"Choose response status codes and content types for success and failure.","prerequisites":["go-validation"]}
-  ]
-}

@@ -2,25 +2,26 @@
 package catalog
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"regexp"
+
+	"github.com/goccy/go-yaml"
 )
 
 type Catalog struct {
-	APIVersion string      `json:"apiVersion"`
-	Challenges []Challenge `json:"challenges"`
+	APIVersion string      `json:"apiVersion" yaml:"apiVersion"`
+	Challenges []Challenge `json:"challenges" yaml:"challenges"`
 }
 
 type Challenge struct {
-	ID            string   `json:"id"`
-	Version       int      `json:"version"`
-	Domain        string   `json:"domain"`
-	Title         string   `json:"title"`
-	Lesson        string   `json:"lesson"`
-	Prerequisites []string `json:"prerequisites"`
+	ID            string   `json:"id" yaml:"id"`
+	Version       int      `json:"version" yaml:"version"`
+	Domain        string   `json:"domain" yaml:"domain"`
+	Title         string   `json:"title" yaml:"title"`
+	Lesson        string   `json:"lesson" yaml:"lesson"`
+	Prerequisites []string `json:"prerequisites" yaml:"prerequisites"`
 }
 
 var slug = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
@@ -28,14 +29,13 @@ var slug = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 // Load rejects unknown fields, trailing documents, invalid references, and cycles.
 func Load(r io.Reader) (Catalog, error) {
 	var c Catalog
-	d := json.NewDecoder(io.LimitReader(r, 1<<20))
-	d.DisallowUnknownFields()
+	d := yaml.NewDecoder(io.LimitReader(r, 1<<20), yaml.Strict())
 	if err := d.Decode(&c); err != nil {
 		return c, fmt.Errorf("decode catalog: %w", err)
 	}
 	var extra any
 	if err := d.Decode(&extra); !errors.Is(err, io.EOF) {
-		return c, errors.New("catalog must contain exactly one JSON document")
+		return c, errors.New("catalog must contain exactly one YAML document")
 	}
 	if err := c.Validate(); err != nil {
 		return c, err

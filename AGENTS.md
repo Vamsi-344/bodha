@@ -6,7 +6,7 @@ The product contract lives in `docs/Bodha_Project_Specification.md`; record prog
 
 ## Build, Test, and Development Commands
 
-Run `cd backend && go test ./...` for the current tests and `go run ./cmd/catalogcheck ../content/catalog.json` to validate the initial catalog. Document setup and other commands as they become available.
+Run `cd backend && go test ./...` for the current tests and `go run ./cmd/catalogcheck ../content/catalog.yaml` to validate the initial catalog. Document setup and other commands as they become available.
 
 ## Coding Style & Naming Conventions
 
