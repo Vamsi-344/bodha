@@ -36,3 +36,14 @@ Complete Day 1: implement strict YAML manifests and persistence, PostgreSQL migr
 - Replaced the preliminary JSON catalog with strict YAML, expanded the four original lesson summaries, and added duplicate/unknown field coverage. Catalog version hashes and immutable database catalog records still need implementation.
 - Added atomic session rotation on login and integration coverage for invalid credentials, rotation and expiration; added malformed-response and canceled-request provider tests. The disposable PostgreSQL integration suite and `go vet ./...` pass.
 - Vercel and Supabase account inspection found no existing Bodha project. No cloud deployment or database was provisioned. A production-capable architecture, full path personalization, operational provider limits and the remaining features noted above are still required.
+
+## Blueprint checkpoint and catalog persistence
+
+- Submitted Checkpoint 1 (The Blueprint) with the Learn a New Skill track, the project description, Discord username supplied for the form, and a rough sketch of the **planned** workspace. Tally confirmed receipt. Public reposting was set to No; the sketch was not posted to Discord.
+- Added version-tracked PostgreSQL migrations and catalog snapshots with SHA-256 hashes. API startup refuses to alter an existing version or continue if a path references missing catalog content. Paths read their pinned content from PostgreSQL; authors must increment versions when changing a lesson.
+- Verified migration up, repeated up, down and re-apply on the disposable `bodha_test` database, and safely baselined the earlier local development schema. The test suite checks that changing an existing catalog version is rejected.
+- Remaining Day 1 limitations: catalog manifests are currently one YAML file rather than the complete authored challenge/lab schema; diagnostic responses are stored but do not yet personalize ordering; the Sarvam client is not yet connected to the mentor UI or protected by usage budgets. The lab runner and later milestones remain unavailable.
+
+## Diagnostic path selection
+
+- A missed diagnostic answer now adds a domain-specific foundations review before the main lessons; prerequisite order remains enforced. The path explains why the review was included. This is initial diagnostic routing, not practical competency evidence or mastery.

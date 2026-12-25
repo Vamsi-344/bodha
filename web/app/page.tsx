@@ -11,6 +11,7 @@ type Path = {
   level: string;
   minutesPerDay: number;
   language: string;
+  diagnosticReview?: boolean;
   items?: Challenge[];
 };
 const questions: Record<
@@ -407,6 +408,11 @@ export default function Home() {
                 </p>
               </div>
             </div>
+            <p className="path-note">
+              {selected.diagnosticReview
+                ? "Your diagnostic suggested a short review, so your path starts with the foundations."
+                : "Your diagnostic points to starting with the core lessons."}
+            </p>
             <div className="path-list">
               {selected.items?.map((item, i) => (
                 <article className="lesson-row" key={item.id}>
@@ -422,8 +428,8 @@ export default function Home() {
               ))}
             </div>
             <p className="footnote">
-              Your path is based on the current curated catalog. Practical labs
-              and adaptive recommendations are not available yet.
+              Your path uses the curated catalog. Practical labs and
+              evidence-based recommendations are not available yet.
             </p>
           </section>
         ) : (

@@ -1,5 +1,15 @@
 apiVersion: bodha.io/v1alpha1
 challenges:
+  - id: dsa-search-foundations
+    version: 1
+    domain: dsa
+    title: Review sorted arrays and boundaries
+    lesson: >-
+      Sorted values let you rule out a section of an array after one comparison.
+      Before searching, consider the empty case and check the first and last positions.
+      Walk through a short ordered list by hand and write down the candidate range.
+    prerequisites: []
+    diagnosticReview: true
   - id: dsa-binary-search
     version: 1
     domain: dsa
@@ -21,6 +31,17 @@ challenges:
       earlier match. Check an array with all equal values, a missing target, and a
       match at index zero. Write down what each bound means before updating it.
     prerequisites: [dsa-binary-search]
+  - id: go-http-foundations
+    version: 1
+    domain: go
+    title: Review HTTP request and response basics
+    lesson: >-
+      A client sends a request and receives a response with a status and optionally a body.
+      JSON can carry structured data. A 400 response signals a problem with the request;
+      a 201 response indicates that a new resource was created. Compare these cases
+      before writing a handler.
+    prerequisites: []
+    diagnosticReview: true
   - id: go-validation
     version: 1
     domain: go

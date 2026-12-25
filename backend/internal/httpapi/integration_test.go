@@ -28,6 +28,9 @@ func TestIntegration(t *testing.T) {
 	if e = db.QueryRow(ctx, "SELECT current_database()").Scan(&name); e != nil || name != "bodha_test" {
 		t.Fatal("integration tests require database named bodha_test")
 	}
+	if _, e = db.Exec(ctx, "DROP TABLE IF EXISTS schema_migrations"); e != nil {
+		t.Fatal(e)
+	}
 	up, e := os.ReadFile("../../migrations/001_foundation.up.sql")
 	if e != nil {
 		t.Fatal(e)
@@ -36,14 +39,31 @@ func TestIntegration(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	catalogUp, e := os.ReadFile("../../migrations/002_catalog.up.sql")
+	if e != nil {
+		t.Fatal(e)
+	}
+	catalogDown, e := os.ReadFile("../../migrations/002_catalog.down.sql")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = db.Exec(ctx, string(catalogDown)); e != nil {
+		t.Fatal(e)
+	}
 	if _, e = db.Exec(ctx, string(down)); e != nil {
 		t.Fatal(e)
 	}
 	if _, e = db.Exec(ctx, string(up)); e != nil {
 		t.Fatal(e)
 	}
+	if _, e = db.Exec(ctx, string(catalogUp)); e != nil {
+		t.Fatal(e)
+	}
 	t.Cleanup(func() {
 		defer db.Close()
+		if _, err := db.Exec(ctx, string(catalogDown)); err != nil {
+			t.Error(err)
+		}
 		if _, err := db.Exec(ctx, string(down)); err != nil {
 			t.Error(err)
 		}
@@ -56,6 +76,15 @@ func TestIntegration(t *testing.T) {
 	cat, e := catalog.Load(f)
 	if e != nil {
 		t.Fatal(e)
+	}
+	if e = catalog.Sync(ctx, db, cat); e != nil {
+		t.Fatal(e)
+	}
+	changed := cat
+	changed.Challenges = append([]catalog.Challenge(nil), cat.Challenges...)
+	changed.Challenges[0].Title += " changed"
+	if e = catalog.Sync(ctx, db, changed); e == nil {
+		t.Fatal("catalog version mutation should fail")
 	}
 	router := (&Server{DB: db, Catalog: cat, Origin: "http://localhost:3000"}).Router()
 	request := func(method, path string, body any, cookies []*http.Cookie, csrf, origin string) *httptest.ResponseRecorder {
@@ -127,6 +156,24 @@ func TestIntegration(t *testing.T) {
 	}
 	if w = request("GET", "/api/v1/paths/"+path.ID, nil, owner, "", ""); w.Code != 200 {
 		t.Fatalf("owner read: %d %s", w.Code, w.Body)
+	}
+	body["diagnosticAnswers"] = map[string]string{"dsa-1": "sorted", "dsa-2": "long", "dsa-3": "halve"}
+	w = request("POST", "/api/v1/paths", body, owner, csrf, "http://localhost:3000")
+	if w.Code != 201 {
+		t.Fatalf("create review path: %d %s", w.Code, w.Body)
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &path); err != nil {
+		t.Fatal(err)
+	}
+	w = request("GET", "/api/v1/paths/"+path.ID, nil, owner, "", "")
+	var reviewPath struct {
+		Review bool `json:"diagnosticReview"`
+		Items  []struct {
+			ID string `json:"id"`
+		} `json:"items"`
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &reviewPath) != nil || !reviewPath.Review || len(reviewPath.Items) == 0 || reviewPath.Items[0].ID != "dsa-search-foundations" {
+		t.Fatalf("diagnostic review path: %d %s", w.Code, w.Body)
 	}
 	if w = request("POST", "/api/v1/auth/logout", map[string]string{}, owner, csrf, "http://localhost:3000"); w.Code != 204 {
 		t.Fatalf("logout: %d", w.Code)

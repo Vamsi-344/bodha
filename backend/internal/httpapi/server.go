@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/mail"
@@ -261,6 +262,44 @@ func validatePath(in pathInput) error {
 	}
 	return nil
 }
+
+// plan includes a curated review when the diagnostic contains a wrong answer.
+func plan(challenges []catalog.Challenge, in pathInput) []catalog.Challenge {
+	needsReview := false
+	for id, answer := range in.Answers {
+		if answer != diagnostic[in.Domain][id] {
+			needsReview = true
+		}
+	}
+	selected := make([]catalog.Challenge, 0)
+	eligible := make(map[string]catalog.Challenge)
+	for _, ch := range challenges {
+		if ch.Domain == in.Domain && (!ch.DiagnosticReview || needsReview) {
+			eligible[ch.ID] = ch
+		}
+	}
+	seen := make(map[string]bool)
+	var appendPrerequisites func(catalog.Challenge)
+	appendPrerequisites = func(ch catalog.Challenge) {
+		if seen[ch.ID] {
+			return
+		}
+		seen[ch.ID] = true
+		for _, id := range ch.Prerequisites {
+			if pre, ok := eligible[id]; ok {
+				appendPrerequisites(pre)
+			}
+		}
+		selected = append(selected, ch)
+	}
+	for _, ch := range challenges {
+		if _, ok := eligible[ch.ID]; ok {
+			appendPrerequisites(ch)
+		}
+	}
+	return selected
+}
+
 func (s *Server) createPath(c *gin.Context) {
 	a, _, ok := s.session(c, true)
 	if !ok {
@@ -284,15 +323,13 @@ func (s *Server) createPath(c *gin.Context) {
 		return
 	}
 	pos := 0
-	for _, ch := range s.Catalog.Challenges {
-		if ch.Domain == in.Domain {
-			_, e = tx.Exec(c, "INSERT INTO path_items(path_id,challenge_slug,challenge_version,position) VALUES($1,$2,$3,$4)", id, ch.ID, ch.Version, pos)
-			if e != nil {
-				fail(c, 503, "DATABASE_UNAVAILABLE", "Could not create path")
-				return
-			}
-			pos++
+	for _, ch := range plan(s.Catalog.Challenges, in) {
+		_, e = tx.Exec(c, "INSERT INTO path_items(path_id,challenge_slug,challenge_version,position) VALUES($1,$2,$3,$4)", id, ch.ID, ch.Version, pos)
+		if e != nil {
+			fail(c, 503, "DATABASE_UNAVAILABLE", "Could not create path")
+			return
 		}
+		pos++
 	}
 	for q, answer := range in.Answers {
 		_, e = tx.Exec(c, "INSERT INTO diagnostic_answers(path_id,question_id,answer,correct) VALUES($1,$2,$3,$4)", id, q, answer, answer == diagnostic[in.Domain][q])
@@ -346,7 +383,7 @@ func (s *Server) getPath(c *gin.Context) {
 		fail(c, 404, "NOT_FOUND", "Path not found")
 		return
 	}
-	rows, e := s.DB.Query(c, "SELECT challenge_slug,challenge_version FROM path_items WHERE path_id=$1 ORDER BY position", id)
+	rows, e := s.DB.Query(c, "SELECT cv.document FROM path_items p LEFT JOIN catalog_versions cv ON cv.kind=p.challenge_kind AND cv.slug=p.challenge_slug AND cv.version=p.challenge_version WHERE p.path_id=$1 ORDER BY p.position", id)
 	if e != nil {
 		fail(c, 503, "DATABASE_UNAVAILABLE", "Could not load path")
 		return
@@ -354,21 +391,26 @@ func (s *Server) getPath(c *gin.Context) {
 	defer rows.Close()
 	items := []gin.H{}
 	for rows.Next() {
-		var slug string
-		var version int
-		if rows.Scan(&slug, &version) != nil {
+		var raw []byte
+		if rows.Scan(&raw) != nil {
 			fail(c, 503, "DATABASE_UNAVAILABLE", "Could not load path")
 			return
 		}
-		for _, ch := range s.Catalog.Challenges {
-			if ch.ID == slug && ch.Version == version {
-				items = append(items, gin.H{"id": ch.ID, "version": ch.Version, "title": ch.Title, "lesson": ch.Lesson})
-			}
+		var ch catalog.Challenge
+		if err := json.Unmarshal(raw, &ch); err != nil {
+			fail(c, 503, "INVALID_CATALOG", "Could not load path")
+			return
 		}
+		items = append(items, gin.H{"id": ch.ID, "version": ch.Version, "title": ch.Title, "lesson": ch.Lesson})
 	}
 	if rows.Err() != nil {
 		fail(c, 503, "DATABASE_UNAVAILABLE", "Could not load path")
 		return
 	}
-	c.JSON(200, gin.H{"id": id, "domain": domain, "goal": goal, "level": level, "minutesPerDay": minutes, "language": language, "items": items})
+	var needsReview bool
+	if err := s.DB.QueryRow(c, "SELECT EXISTS(SELECT 1 FROM diagnostic_answers WHERE path_id=$1 AND NOT correct)", id).Scan(&needsReview); err != nil {
+		fail(c, 503, "DATABASE_UNAVAILABLE", "Could not load diagnostic")
+		return
+	}
+	c.JSON(200, gin.H{"id": id, "domain": domain, "goal": goal, "level": level, "minutesPerDay": minutes, "language": language, "items": items, "diagnosticReview": needsReview})
 }

@@ -16,12 +16,13 @@ type Catalog struct {
 }
 
 type Challenge struct {
-	ID            string   `json:"id" yaml:"id"`
-	Version       int      `json:"version" yaml:"version"`
-	Domain        string   `json:"domain" yaml:"domain"`
-	Title         string   `json:"title" yaml:"title"`
-	Lesson        string   `json:"lesson" yaml:"lesson"`
-	Prerequisites []string `json:"prerequisites" yaml:"prerequisites"`
+	ID               string   `json:"id" yaml:"id"`
+	Version          int      `json:"version" yaml:"version"`
+	Domain           string   `json:"domain" yaml:"domain"`
+	Title            string   `json:"title" yaml:"title"`
+	Lesson           string   `json:"lesson" yaml:"lesson"`
+	Prerequisites    []string `json:"prerequisites" yaml:"prerequisites"`
+	DiagnosticReview bool     `json:"diagnosticReview,omitempty" yaml:"diagnosticReview,omitempty"`
 }
 
 var slug = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
@@ -71,7 +72,7 @@ func (c Catalog) Validate() error {
 		seen := make(map[string]bool)
 		for _, pre := range ch.Prerequisites {
 			p, ok := byID[pre]
-			if !ok || p.Domain != ch.Domain || seen[pre] {
+			if !ok || p.Domain != ch.Domain || seen[pre] || (p.DiagnosticReview && !ch.DiagnosticReview) {
 				return fmt.Errorf("invalid prerequisite %q for %q", pre, id)
 			}
 			seen[pre] = true

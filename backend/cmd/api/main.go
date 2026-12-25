@@ -42,6 +42,9 @@ func main() {
 	if err = db.Ping(context.Background()); err != nil {
 		log.Fatal("database unavailable")
 	}
+	if err = catalog.Sync(context.Background(), db, cat); err != nil {
+		log.Fatalf("catalog sync failed: %v", err)
+	}
 	s := httpapi.Server{DB: db, Catalog: cat, Origin: origin, Secure: secure}
 	server := &http.Server{Addr: "127.0.0.1:8080", Handler: s.Router(), ReadHeaderTimeout: 5 * time.Second}
 	log.Fatal(server.ListenAndServe())
