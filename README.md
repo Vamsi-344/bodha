@@ -1,0 +1,44 @@
+# Bodha
+
+Bodha is an early-stage, invite-only technical learning platform for the Sarvam Year-End Hackathon. It aims to connect catalog-grounded lessons, practical exercises, deterministic assessment and multilingual mentoring. The [product specification](docs/Bodha_Project_Specification.md) describes the full plan.
+
+## Current status
+
+The Day 1 foundation includes invite registration, password authentication, PostgreSQL-backed sessions and learning paths, a short diagnostic, and a Next.js catalog and dashboard. A Go Sarvam client has offline contract tests; minimal live chat, speech-to-text and text-to-speech smoke calls succeeded with an authorized account. The mentor UI, budgets, speech duration checks and provider endpoints are not yet connected to the app.
+
+Labs, terminal, deterministic grading, adaptive recommendations and Kubernetes are **not available**. The catalog contains short original lesson summaries, not complete exercises. Diagnostic answers are recorded but do not yet change the path. This is local development software, not a production or public-compute deployment.
+
+## Run locally
+
+Requirements: Go 1.25+, Node.js, npm and Docker Compose. The included database has a fixed password and binds to localhost; use it only for local development. Never put real secrets in Git.
+
+```sh
+docker compose up -d --wait db
+cd backend
+export DATABASE_URL='postgres://bodha:local-dev-only@127.0.0.1:55432/bodha?sslmode=disable'
+export APP_ENV=development APP_ORIGIN=http://localhost:3000
+go run ./cmd/migrate up
+go run ./cmd/invite       # copy this one-time, 24-hour invite locally
+go run ./cmd/api
+```
+
+In another terminal:
+
+```sh
+cd web
+npm ci
+npm run dev
+```
+
+Visit `http://localhost:3000`, register with the invite and create a learning path. Repeat `go run ./cmd/invite` for each account. The migration command is for a fresh database; it is not yet a version-tracking migration system. `go run ./cmd/migrate down` deletes the foundation tables and their data. Stop services with `docker compose down`; this retains the database volume.
+
+## Checks
+
+```sh
+cd backend && go test ./... && go vet ./...
+cd ../web && npm ci && npm run lint && npm run build
+```
+
+The HTTP integration test is opt-in and destroys the tables in a database named `bodha_test`. Create a disposable database with that name, then set `BODHA_TEST_DATABASE_URL` before `go test ./...`. Contract tests use local fixtures and do not consume credits. The explicit `cmd/sarvam-smoke` program makes paid calls; run it only with authorization, a server-side `SARVAM_API_KEY`, and a short WAV sample. Never place the key in frontend code or a container used for learner exercises.
+
+See [implementation progress](docs/implementation-log.md) for verified results and remaining work. The lab runner must stay disabled until the dedicated-host security gates in the specification are met.

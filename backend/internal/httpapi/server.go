@@ -1,0 +1,362 @@
+package httpapi
+
+import (
+	"crypto/subtle"
+	"errors"
+	"net/http"
+	"net/mail"
+	"strings"
+	"sync"
+	"time"
+
+	"bodha/backend/internal/auth"
+	"bodha/backend/internal/catalog"
+	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type Server struct {
+	DB       *pgxpool.Pool
+	Catalog  catalog.Catalog
+	Origin   string
+	Secure   bool
+	mu       sync.Mutex
+	attempts map[string][]time.Time
+}
+type account struct{ ID, Email, Language string }
+
+func (s *Server) Router() *gin.Engine {
+	r := gin.New()
+	// The API is loopback-only; forwarded client IP headers are never trusted.
+	if err := r.SetTrustedProxies(nil); err != nil {
+		panic(err)
+	}
+	r.Use(gin.Recovery())
+	r.Use(func(c *gin.Context) {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10)
+		c.Header("Cache-Control", "no-store")
+		if c.Request.Method != "GET" && c.Request.Header.Get("Origin") != s.Origin {
+			fail(c, 403, "ORIGIN", "Invalid origin")
+			return
+		}
+		c.Next()
+	})
+	v := r.Group("/api/v1")
+	v.GET("/healthz", func(c *gin.Context) { c.JSON(200, gin.H{"status": "ok"}) })
+	v.GET("/readyz", func(c *gin.Context) {
+		if s.DB.Ping(c) != nil {
+			fail(c, 503, "DATABASE_UNAVAILABLE", "Database unavailable")
+			return
+		}
+		c.JSON(200, gin.H{"status": "ok", "labs": "unavailable"})
+	})
+	v.POST("/auth/register", s.register)
+	v.POST("/auth/login", s.login)
+	v.GET("/catalog", func(c *gin.Context) {
+		c.JSON(200, gin.H{"challenges": s.Catalog.Challenges, "kubernetes": "unavailable"})
+	})
+	v.GET("/me", s.me)
+	v.POST("/auth/logout", s.logout)
+	v.GET("/paths", s.listPaths)
+	v.POST("/paths", s.createPath)
+	v.GET("/paths/:id", s.getPath)
+	return r
+}
+func fail(c *gin.Context, status int, code, msg string) {
+	c.AbortWithStatusJSON(status, gin.H{"error": gin.H{"code": code, "message": msg}})
+}
+func (s *Server) allow(ip string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.attempts == nil {
+		s.attempts = map[string][]time.Time{}
+	}
+	now := time.Now()
+	for key, stamps := range s.attempts {
+		if len(stamps) == 0 || now.Sub(stamps[len(stamps)-1]) > time.Minute {
+			delete(s.attempts, key)
+		}
+	}
+	if len(s.attempts) > 10000 {
+		return false
+	}
+	a := s.attempts[ip]
+	if len(a) >= 10 {
+		return false
+	}
+	s.attempts[ip] = append(a, now)
+	return true
+}
+func (s *Server) cookies(c *gin.Context, session, csrf string) {
+	for name, value := range map[string]string{"bodha_session": session, "bodha_csrf": csrf} {
+		http.SetCookie(c.Writer, &http.Cookie{Name: name, Value: value, Path: "/", MaxAge: 86400, HttpOnly: true, Secure: s.Secure, SameSite: http.SameSiteLaxMode})
+	}
+}
+func (s *Server) session(c *gin.Context, mutation bool) (account, string, bool) {
+	var a account
+	token, e := c.Cookie("bodha_session")
+	csrf, e2 := c.Cookie("bodha_csrf")
+	if e != nil || e2 != nil {
+		fail(c, 401, "UNAUTHENTICATED", "Sign in to continue")
+		return a, "", false
+	}
+	var csrfHash []byte
+	err := s.DB.QueryRow(c, "SELECT u.id::text,u.email,u.preferred_language,s.csrf_hash FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1 AND s.expires_at>now() AND s.revoked_at IS NULL AND u.disabled_at IS NULL", auth.HashToken(token)).Scan(&a.ID, &a.Email, &a.Language, &csrfHash)
+	if err != nil || subtle.ConstantTimeCompare(csrfHash, auth.HashToken(csrf)) != 1 {
+		fail(c, 401, "UNAUTHENTICATED", "Sign in to continue")
+		return a, "", false
+	}
+	if mutation && subtle.ConstantTimeCompare([]byte(c.GetHeader("X-CSRF-Token")), []byte(csrf)) != 1 {
+		fail(c, 403, "CSRF", "Invalid request token")
+		return a, "", false
+	}
+	return a, csrf, true
+}
+func (s *Server) register(c *gin.Context) {
+	if !s.allow(c.ClientIP()) {
+		fail(c, 429, "RATE_LIMIT", "Try again later")
+		return
+	}
+	var in struct{ Invite, Email, Password string }
+	if c.ShouldBindJSON(&in) != nil {
+		fail(c, 400, "INVALID_INPUT", "Invalid registration")
+		return
+	}
+	in.Email = strings.ToLower(strings.TrimSpace(in.Email))
+	address, e := mail.ParseAddress(in.Email)
+	if e != nil || address.Address != in.Email || len(in.Email) > 254 || len(in.Password) < 12 || len(in.Password) > 128 || len(in.Invite) > 128 {
+		fail(c, 400, "INVALID_INPUT", "Enter a valid email, invitation and password of at least 12 characters")
+		return
+	}
+	hash, e := auth.HashPassword(in.Password)
+	if e != nil {
+		fail(c, 500, "INTERNAL", "Could not create account")
+		return
+	}
+	sess, e := auth.Token()
+	if e != nil {
+		fail(c, 500, "INTERNAL", "Could not create session")
+		return
+	}
+	csrf, e := auth.Token()
+	if e != nil {
+		fail(c, 500, "INTERNAL", "Could not create session")
+		return
+	}
+	tx, e := s.DB.Begin(c)
+	if e != nil {
+		fail(c, 503, "DATABASE_UNAVAILABLE", "Database unavailable")
+		return
+	}
+	defer tx.Rollback(c)
+	tag, e := tx.Exec(c, "UPDATE invitations SET consumed_at=now() WHERE token_hash=$1 AND consumed_at IS NULL AND expires_at>now()", auth.HashToken(in.Invite))
+	if e != nil || tag.RowsAffected() != 1 {
+		fail(c, 400, "INVALID_INVITE", "Invitation is invalid or expired")
+		return
+	}
+	var id string
+	e = tx.QueryRow(c, "INSERT INTO users(email,password_hash) VALUES($1,$2) RETURNING id::text", in.Email, hash).Scan(&id)
+	if e != nil {
+		fail(c, 409, "REGISTRATION_FAILED", "Could not create account")
+		return
+	}
+	_, e = tx.Exec(c, "INSERT INTO sessions(token_hash,user_id,csrf_hash,expires_at) VALUES($1,$2,$3,now()+interval '1 day')", auth.HashToken(sess), id, auth.HashToken(csrf))
+	if e != nil || tx.Commit(c) != nil {
+		fail(c, 503, "DATABASE_UNAVAILABLE", "Could not create account")
+		return
+	}
+	s.cookies(c, sess, csrf)
+	c.JSON(201, gin.H{"id": id, "email": in.Email, "csrfToken": csrf})
+}
+func (s *Server) login(c *gin.Context) {
+	if !s.allow(c.ClientIP()) {
+		fail(c, 429, "RATE_LIMIT", "Try again later")
+		return
+	}
+	var in struct{ Email, Password string }
+	if c.ShouldBindJSON(&in) != nil || len(in.Password) > 128 {
+		fail(c, 400, "INVALID_INPUT", "Invalid login")
+		return
+	}
+	var id, hash string
+	err := s.DB.QueryRow(c, "SELECT id::text,password_hash FROM users WHERE email=$1 AND disabled_at IS NULL", strings.ToLower(strings.TrimSpace(in.Email))).Scan(&id, &hash)
+	if err != nil || !auth.VerifyPassword(hash, in.Password) {
+		fail(c, 401, "INVALID_CREDENTIALS", "Email or password is incorrect")
+		return
+	}
+	sess, e := auth.Token()
+	if e != nil {
+		fail(c, 500, "INTERNAL", "Could not create session")
+		return
+	}
+	csrf, e := auth.Token()
+	if e != nil {
+		fail(c, 500, "INTERNAL", "Could not create session")
+		return
+	}
+	_, e = s.DB.Exec(c, "INSERT INTO sessions(token_hash,user_id,csrf_hash,expires_at) VALUES($1,$2,$3,now()+interval '1 day')", auth.HashToken(sess), id, auth.HashToken(csrf))
+	if e != nil {
+		fail(c, 503, "DATABASE_UNAVAILABLE", "Could not create session")
+		return
+	}
+	s.cookies(c, sess, csrf)
+	c.JSON(200, gin.H{"id": id, "csrfToken": csrf})
+}
+func (s *Server) me(c *gin.Context) {
+	a, csrf, ok := s.session(c, false)
+	if ok {
+		c.JSON(200, gin.H{"id": a.ID, "email": a.Email, "language": a.Language, "csrfToken": csrf})
+	}
+}
+func (s *Server) logout(c *gin.Context) {
+	_, _, ok := s.session(c, true)
+	if !ok {
+		return
+	}
+	token, _ := c.Cookie("bodha_session")
+	if _, err := s.DB.Exec(c, "UPDATE sessions SET revoked_at=now() WHERE token_hash=$1", auth.HashToken(token)); err != nil {
+		fail(c, 503, "DATABASE_UNAVAILABLE", "Could not sign out")
+		return
+	}
+	for _, n := range []string{"bodha_session", "bodha_csrf"} {
+		http.SetCookie(c.Writer, &http.Cookie{Name: n, Path: "/", MaxAge: -1, HttpOnly: true, Secure: s.Secure, SameSite: http.SameSiteLaxMode})
+	}
+	c.Status(204)
+}
+
+type pathInput struct {
+	Domain   string            `json:"domain"`
+	Goal     string            `json:"goal"`
+	Level    string            `json:"level"`
+	Minutes  int               `json:"minutesPerDay"`
+	Language string            `json:"language"`
+	Answers  map[string]string `json:"diagnosticAnswers"`
+}
+
+var diagnostic = map[string]map[string]string{"dsa": {"dsa-1": "sorted", "dsa-2": "empty", "dsa-3": "halve"}, "go": {"go-1": "400", "go-2": "201", "go-3": "json"}}
+
+func validatePath(in pathInput) error {
+	if _, ok := diagnostic[in.Domain]; !ok {
+		return errors.New("invalid domain")
+	}
+	if len(strings.TrimSpace(in.Goal)) < 3 || len(in.Goal) > 500 || (in.Level != "beginner" && in.Level != "intermediate") || in.Minutes < 5 || in.Minutes > 240 || (in.Language != "en-IN" && in.Language != "te-IN" && in.Language != "hi-IN") || len(in.Answers) != 3 {
+		return errors.New("invalid path details")
+	}
+	for id, a := range in.Answers {
+		if _, ok := diagnostic[in.Domain][id]; !ok || len(a) == 0 || len(a) > 100 {
+			return errors.New("invalid diagnostic answers")
+		}
+	}
+	return nil
+}
+func (s *Server) createPath(c *gin.Context) {
+	a, _, ok := s.session(c, true)
+	if !ok {
+		return
+	}
+	var in pathInput
+	if c.ShouldBindJSON(&in) != nil || validatePath(in) != nil {
+		fail(c, 400, "INVALID_INPUT", "Check your path details and diagnostic answers")
+		return
+	}
+	tx, e := s.DB.Begin(c)
+	if e != nil {
+		fail(c, 503, "DATABASE_UNAVAILABLE", "Database unavailable")
+		return
+	}
+	defer tx.Rollback(c)
+	var id string
+	e = tx.QueryRow(c, "INSERT INTO learning_paths(user_id,domain,goal,level,minutes_per_day,language) VALUES($1,$2,$3,$4,$5,$6) RETURNING id::text", a.ID, in.Domain, strings.TrimSpace(in.Goal), in.Level, in.Minutes, in.Language).Scan(&id)
+	if e != nil {
+		fail(c, 503, "DATABASE_UNAVAILABLE", "Could not create path")
+		return
+	}
+	pos := 0
+	for _, ch := range s.Catalog.Challenges {
+		if ch.Domain == in.Domain {
+			_, e = tx.Exec(c, "INSERT INTO path_items(path_id,challenge_slug,challenge_version,position) VALUES($1,$2,$3,$4)", id, ch.ID, ch.Version, pos)
+			if e != nil {
+				fail(c, 503, "DATABASE_UNAVAILABLE", "Could not create path")
+				return
+			}
+			pos++
+		}
+	}
+	for q, answer := range in.Answers {
+		_, e = tx.Exec(c, "INSERT INTO diagnostic_answers(path_id,question_id,answer,correct) VALUES($1,$2,$3,$4)", id, q, answer, answer == diagnostic[in.Domain][q])
+		if e != nil {
+			fail(c, 503, "DATABASE_UNAVAILABLE", "Could not save diagnostic")
+			return
+		}
+	}
+	if e = tx.Commit(c); e != nil {
+		fail(c, 503, "DATABASE_UNAVAILABLE", "Could not create path")
+		return
+	}
+	c.JSON(201, gin.H{"id": id})
+}
+func (s *Server) listPaths(c *gin.Context) {
+	a, _, ok := s.session(c, false)
+	if !ok {
+		return
+	}
+	rows, e := s.DB.Query(c, "SELECT id::text,domain,goal,level,minutes_per_day,language FROM learning_paths WHERE user_id=$1 ORDER BY created_at DESC", a.ID)
+	if e != nil {
+		fail(c, 503, "DATABASE_UNAVAILABLE", "Could not load paths")
+		return
+	}
+	defer rows.Close()
+	items := []gin.H{}
+	for rows.Next() {
+		var id, domain, goal, level, language string
+		var minutes int
+		if rows.Scan(&id, &domain, &goal, &level, &minutes, &language) != nil {
+			fail(c, 503, "DATABASE_UNAVAILABLE", "Could not load paths")
+			return
+		}
+		items = append(items, gin.H{"id": id, "domain": domain, "goal": goal, "level": level, "minutesPerDay": minutes, "language": language})
+	}
+	if rows.Err() != nil {
+		fail(c, 503, "DATABASE_UNAVAILABLE", "Could not load paths")
+		return
+	}
+	c.JSON(200, gin.H{"items": items, "nextCursor": nil})
+}
+func (s *Server) getPath(c *gin.Context) {
+	a, _, ok := s.session(c, false)
+	if !ok {
+		return
+	}
+	var id, domain, goal, level, language string
+	var minutes int
+	e := s.DB.QueryRow(c, "SELECT id::text,domain,goal,level,minutes_per_day,language FROM learning_paths WHERE id::text=$1 AND user_id=$2", c.Param("id"), a.ID).Scan(&id, &domain, &goal, &level, &minutes, &language)
+	if e != nil {
+		fail(c, 404, "NOT_FOUND", "Path not found")
+		return
+	}
+	rows, e := s.DB.Query(c, "SELECT challenge_slug,challenge_version FROM path_items WHERE path_id=$1 ORDER BY position", id)
+	if e != nil {
+		fail(c, 503, "DATABASE_UNAVAILABLE", "Could not load path")
+		return
+	}
+	defer rows.Close()
+	items := []gin.H{}
+	for rows.Next() {
+		var slug string
+		var version int
+		if rows.Scan(&slug, &version) != nil {
+			fail(c, 503, "DATABASE_UNAVAILABLE", "Could not load path")
+			return
+		}
+		for _, ch := range s.Catalog.Challenges {
+			if ch.ID == slug && ch.Version == version {
+				items = append(items, gin.H{"id": ch.ID, "version": ch.Version, "title": ch.Title, "lesson": ch.Lesson})
+			}
+		}
+	}
+	if rows.Err() != nil {
+		fail(c, 503, "DATABASE_UNAVAILABLE", "Could not load path")
+		return
+	}
+	c.JSON(200, gin.H{"id": id, "domain": domain, "goal": goal, "level": level, "minutesPerDay": minutes, "language": language, "items": items})
+}
