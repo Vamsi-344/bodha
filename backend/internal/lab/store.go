@@ -121,6 +121,76 @@ func (s Store) Get(ctx context.Context, owner, id string) (Session, error) {
 	return out, err
 }
 
+// RequestReset fences the current generation before queuing its destruction.
+func (s Store) RequestReset(ctx context.Context, owner, id string) error {
+	if !uuid.MatchString(owner) || !uuid.MatchString(id) {
+		return ErrNotFound
+	}
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var generation int
+	err = tx.QueryRow(ctx, `UPDATE lab_sessions SET state='RESETTING',updated_at=clock_timestamp()
+	 WHERE id=$1 AND user_id=$2 AND state='READY' AND expires_at>clock_timestamp()
+	 RETURNING generation`, id, owner).Scan(&generation)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO lab_jobs(lab_session_id,generation,action) VALUES($1,$2,'RESET')`, id, generation); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// FinishReset is called only after confirmed destruction of the old generation.
+// The replacement generation and its provisioning job are created atomically.
+func (s Store) FinishReset(ctx context.Context, job Job) error {
+	if !uuid.MatchString(job.ID) || !uuid.MatchString(job.SessionID) || !uuid.MatchString(job.LeaseToken) || job.Generation < 1 || job.Action != "RESET" {
+		return ErrInvalid
+	}
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var generation int
+	err = tx.QueryRow(ctx, `SELECT s.generation FROM lab_sessions s JOIN lab_jobs j ON j.lab_session_id=s.id
+	 WHERE s.id=$1 AND s.generation=$2 AND s.state='RESETTING' AND s.expires_at>clock_timestamp()
+	 AND j.id=$3 AND j.generation=s.generation AND j.action='RESET' AND j.state='LEASED'
+	 AND j.lease_token=$4 AND j.lease_until>clock_timestamp() FOR UPDATE OF s,j`, job.SessionID, job.Generation, job.ID, job.LeaseToken).Scan(&generation)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrConflict
+	}
+	if err != nil {
+		return err
+	}
+	result, err := tx.Exec(ctx, `UPDATE lab_jobs SET state='DONE',lease_token=NULL,lease_until=NULL
+	 WHERE id=$1 AND state='LEASED' AND lease_token=$2 AND lease_until>clock_timestamp()`, job.ID, job.LeaseToken)
+	if err != nil {
+		return err
+	}
+	if result.RowsAffected() != 1 {
+		return ErrConflict
+	}
+	err = tx.QueryRow(ctx, `UPDATE lab_sessions SET generation=generation+1,state='PROVISIONING',updated_at=clock_timestamp()
+	 WHERE id=$1 AND generation=$2 AND state='RESETTING' AND expires_at>clock_timestamp() RETURNING generation`, job.SessionID, generation).Scan(&generation)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrConflict
+	}
+	if err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO lab_jobs(lab_session_id,generation,action) VALUES($1,$2,'PROVISION')`, job.SessionID, generation); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 // Job leases expire so a crashed worker cannot permanently hold a job.
 type Job struct {
 	ID         string
@@ -137,6 +207,11 @@ func (s Store) Lease(ctx context.Context, duration time.Duration) (Job, error) {
 // LeaseStop reserves only cleanup work, leaving provisioning disabled.
 func (s Store) LeaseStop(ctx context.Context, duration time.Duration) (Job, error) {
 	return s.lease(ctx, duration, "STOP")
+}
+
+// LeaseReset reserves the old-generation destruction stage of a reset.
+func (s Store) LeaseReset(ctx context.Context, duration time.Duration) (Job, error) {
+	return s.lease(ctx, duration, "RESET")
 }
 
 func (s Store) lease(ctx context.Context, duration time.Duration, action string) (Job, error) {
@@ -173,7 +248,7 @@ func (s Store) QueueExpired(ctx context.Context) (int64, error) {
 
 // FinishLease records a successful runtime operation and its state transition atomically.
 func (s Store) FinishLease(ctx context.Context, job Job) error {
-	if !uuid.MatchString(job.ID) || !uuid.MatchString(job.SessionID) || !uuid.MatchString(job.LeaseToken) || job.Generation < 1 || (job.Action != "PROVISION" && job.Action != "RESET" && job.Action != "STOP") {
+	if !uuid.MatchString(job.ID) || !uuid.MatchString(job.SessionID) || !uuid.MatchString(job.LeaseToken) || job.Generation < 1 || (job.Action != "PROVISION" && job.Action != "STOP") {
 		return ErrInvalid
 	}
 	tx, err := s.DB.Begin(ctx)
@@ -187,7 +262,6 @@ func (s Store) FinishLease(ctx context.Context, job Job) error {
 	 AND j.state='LEASED' AND j.lease_token=$5 AND j.lease_until>clock_timestamp()
 	 AND s.generation=j.generation
 	 AND ((j.action='PROVISION' AND s.state IN ('QUEUED','PROVISIONING') AND s.expires_at>clock_timestamp())
-	   OR (j.action='RESET' AND s.state='RESETTING' AND s.expires_at>clock_timestamp())
 	   OR (j.action='STOP' AND s.state='STOPPING')) FOR UPDATE OF s,j`, job.ID, job.SessionID, job.Generation, job.Action, job.LeaseToken).Scan(&state)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrConflict

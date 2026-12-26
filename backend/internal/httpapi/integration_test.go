@@ -368,11 +368,69 @@ func TestIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = db.Exec(ctx, "UPDATE lab_sessions SET generation=generation+1 WHERE id=$1", session.ID); err != nil {
-		t.Fatal(err)
+	if err = store.RequestReset(ctx, otherID, session.ID); !errors.Is(err, lab.ErrNotFound) {
+		t.Fatalf("cross-user reset: %v", err)
+	}
+	if err = store.RequestReset(ctx, ownerID, session.ID); err != nil {
+		t.Fatalf("request reset: %v", err)
+	}
+	if _, err = store.IssueTicket(ctx, ownerID, session.ID); !errors.Is(err, lab.ErrNotFound) {
+		t.Fatalf("ticket issued while resetting: %v", err)
+	}
+	resetJob, err := store.Lease(ctx, time.Minute)
+	if err != nil || resetJob.Action != "RESET" {
+		t.Fatalf("lease reset: %#v %v", resetJob, err)
+	}
+	staleReset := resetJob
+	staleReset.LeaseToken = "123e4567-e89b-42d3-a456-426614174000"
+	if err = store.FinishReset(ctx, staleReset); !errors.Is(err, lab.ErrConflict) {
+		t.Fatalf("stale reset completed: %v", err)
+	}
+	if err = store.FinishLease(ctx, resetJob); !errors.Is(err, lab.ErrInvalid) {
+		t.Fatalf("reset bypassed destruction transition: %v", err)
+	}
+	if err = store.FinishReset(ctx, resetJob); err != nil {
+		t.Fatalf("complete reset: %v", err)
+	}
+	if reset, e := store.Get(ctx, ownerID, session.ID); e != nil || reset.State != "PROVISIONING" || reset.Generation != session.Generation+1 {
+		t.Fatalf("reset did not create new generation: %#v %v", reset, e)
+	}
+	if err = store.FinishReset(ctx, resetJob); !errors.Is(err, lab.ErrConflict) {
+		t.Fatalf("reset replay accepted: %v", err)
 	}
 	if used, err := store.ConsumeTicket(ctx, ownerID, session.ID, staleTicket); err != nil || used {
 		t.Fatalf("stale generation ticket: %v %v", used, err)
+	}
+	newJob, err := store.Lease(ctx, time.Minute)
+	if err != nil || newJob.Action != "PROVISION" || newJob.Generation != session.Generation+1 {
+		t.Fatalf("new generation provision job: %#v %v", newJob, err)
+	}
+	if err = store.FinishLease(ctx, newJob); err != nil {
+		t.Fatalf("finish new generation: %v", err)
+	}
+	if err = store.RequestReset(ctx, ownerID, session.ID); err != nil {
+		t.Fatalf("second reset: %v", err)
+	}
+	resetRuntime := &cleanupRuntime{fail: true}
+	if err = store.CleanupOnce(ctx, resetRuntime); err == nil {
+		t.Fatal("failed reset destruction was not reported")
+	}
+	if reset, e := store.Get(ctx, ownerID, session.ID); e != nil || reset.State != "RESETTING" || reset.Generation != session.Generation+1 {
+		t.Fatalf("failed destroy changed generation: %#v %v", reset, e)
+	}
+	if _, err = db.Exec(ctx, "UPDATE lab_jobs SET lease_until=now()-interval '1 second' WHERE lab_session_id=$1 AND action='RESET' AND state='LEASED'", session.ID); err != nil {
+		t.Fatal(err)
+	}
+	resetRuntime.fail = false
+	if err = store.CleanupOnce(ctx, resetRuntime); err != nil || resetRuntime.calls != 2 {
+		t.Fatalf("reset cleanup retry: %v calls=%d", err, resetRuntime.calls)
+	}
+	newJob, err = store.Lease(ctx, time.Minute)
+	if err != nil || newJob.Action != "PROVISION" || newJob.Generation != session.Generation+2 {
+		t.Fatalf("retried reset provision job: %#v %v", newJob, err)
+	}
+	if err = store.FinishLease(ctx, newJob); err != nil {
+		t.Fatalf("finish retried reset generation: %v", err)
 	}
 	expiredTicket, err := store.IssueTicket(ctx, ownerID, session.ID)
 	if err != nil {
@@ -384,7 +442,7 @@ func TestIntegration(t *testing.T) {
 	if used, err := store.ConsumeTicket(ctx, ownerID, session.ID, expiredTicket); err != nil || used {
 		t.Fatalf("expired ticket: %v %v", used, err)
 	}
-	if _, err = db.Exec(ctx, "UPDATE lab_sessions SET state='PROVISIONING' WHERE id=$1", session.ID); err != nil {
+	if _, err = db.Exec(ctx, "UPDATE lab_sessions SET state='PROVISIONING',generation=generation+1 WHERE id=$1", session.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = db.Exec(ctx, "INSERT INTO lab_jobs(lab_session_id,generation,action) SELECT id,generation,'PROVISION' FROM lab_sessions WHERE id=$1", session.ID); err != nil {
@@ -419,6 +477,36 @@ func TestIntegration(t *testing.T) {
 	}
 	if err = store.CleanupOnce(ctx, runtime); err != nil || runtime.calls != 2 {
 		t.Fatalf("cleanup was not idempotent: %v calls=%d", err, runtime.calls)
+	}
+	session2, _, err := store.Create(ctx, ownerID, "b65d2d19-2caf-47bf-9207-690c94297948", input)
+	if err != nil {
+		t.Fatalf("create reset expiry test: %v", err)
+	}
+	job2, err := store.Lease(ctx, time.Minute)
+	if err != nil {
+		t.Fatalf("prepare reset expiry: %v", err)
+	}
+	if err = store.FinishLease(ctx, job2); err != nil {
+		t.Fatalf("finish reset expiry setup: %v", err)
+	}
+	if err = store.RequestReset(ctx, ownerID, session2.ID); err != nil {
+		t.Fatal(err)
+	}
+	reset2, err := store.Lease(ctx, time.Minute)
+	if err != nil || reset2.Action != "RESET" {
+		t.Fatalf("lease expiring reset: %#v %v", reset2, err)
+	}
+	if _, err = db.Exec(ctx, "UPDATE lab_sessions SET expires_at=now()-interval '1 second' WHERE id=$1", session2.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err = store.CleanupOnce(ctx, runtime); err != nil {
+		t.Fatalf("expiry during reset: %v", err)
+	}
+	if err = store.FinishReset(ctx, reset2); !errors.Is(err, lab.ErrConflict) {
+		t.Fatalf("reset won over expiry: %v", err)
+	}
+	if expired, e := store.Get(ctx, ownerID, session2.ID); e != nil || expired.State != "EXPIRED" || expired.Generation != session2.Generation {
+		t.Fatalf("expiry resurrected reset generation: %#v %v", expired, e)
 	}
 	body["diagnosticAnswers"] = map[string]string{"dsa-1": "sorted", "dsa-2": "long", "dsa-3": "halve"}
 	w = request("POST", "/api/v1/paths", body, owner, csrf, "http://localhost:3000")

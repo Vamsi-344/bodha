@@ -1,4 +1,4 @@
-// labworker performs durable expiry cleanup; provisioning remains disabled.
+// labworker performs expiry and reset cleanup; provisioning remains disabled.
 package main
 
 import (
