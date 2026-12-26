@@ -23,6 +23,18 @@ func main() {
 		log.Fatal(err)
 	}
 }
+
+type watchdogMonitor struct{ failures int }
+
+func (m *watchdogMonitor) observe(healthy bool) bool {
+	if healthy {
+		m.failures = 0
+	} else {
+		m.failures++
+	}
+	return m.failures >= 2
+}
+
 func run() error {
 	socket := flag.String("socket", "", "private Unix socket path in a runner-owned 0700 directory")
 	flag.Parse()
@@ -76,6 +88,7 @@ func run() error {
 	go func() {
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
+		var watchdog watchdogMonitor
 		for {
 			select {
 			case <-ctx.Done():
@@ -86,6 +99,13 @@ func run() error {
 					log.Println("runner expiry cleanup failed")
 				}
 				done()
+				if watchdog.observe(runtime.WatchdogHealthy(time.Now()) == nil) {
+					stopLabs, finish := context.WithTimeout(ctx, 20*time.Second)
+					if err := runtime.FenceAll(stopLabs); err != nil {
+						log.Println("runner watchdog-failure cleanup failed")
+					}
+					finish()
+				}
 			}
 		}
 	}()

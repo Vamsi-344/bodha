@@ -113,4 +113,26 @@ Complete Day 1: implement strict YAML manifests and persistence, PostgreSQL migr
 - Fence records and lifecycle locking now use a private, runner-owned home directory. Fence creation synchronizes the file and directory. Startup fails closed if fences from the earlier runtime-directory version remain; old and new runner versions must not run together.
 - The reaper now removes a fenced managed container even when its expiry has not arrived. On a disposable iximiuz VM, the direct sandbox tests passed, a simulated late container was removed, fence records survived an actual reboot, and a post-reboot simulated late container was removed using a persisted fence. No real timed-out engine request was induced.
 - This provides eventual reconciliation, not instantaneous prevention: a late container can exist until the next successful sweep. Watchdog health enforcement, provisioning worker integration, authenticated browser terminal and editor integration, and the full browser lifecycle are still required. Admission remains disabled.
+
+### Day 2 continuation — watchdog admission gate
+
+- The independent reaper now invalidates its heartbeat before each sweep and publishes a fresh heartbeat only after successful reconciliation. Sandbox provisioning checks for a private, correctly owned heartbeat no more than 45 seconds old both before the canary and immediately before container creation. The runtime-directory heartbeat does not survive reboot.
+- On a disposable iximiuz VM, stopping the systemd timer and artificially aging its heartbeat caused admission to fail; restarting the service allowed the direct sandbox lifecycle tests to pass. Backend race tests and Go vet passed. The stale-heartbeat check simulated elapsed time rather than waiting for the timeout.
+- A stopped timer can still leave a fresh heartbeat for up to 45 seconds, and active labs are not yet terminated when watchdog health fails. Provisioning worker integration, authenticated browser terminal, editor integration and the full browser lifecycle remain incomplete; browser admission stays disabled.
+
+### Day 2 continuation — provisioning worker recovery
+
+- Added a provisioning worker path gated by the private runner readiness endpoint. The worker passes the database deadline to the runner; after an interrupted attempt, it destroys and fences the old generation before atomically queuing a replacement generation. PostgreSQL tests cover failed attempts, lease recovery, deadline propagation and successful replacement using a fake runner.
+- The private runner still returns 503 for readiness and provisioning, so this path is not enabled or tested against a real container. Worker readiness, post-timeout reconciliation, authenticated terminal transport, editor integration and the browser lifecycle remain unfinished. No browser lab is advertised as available.
+
+### Day 2 continuation — active watchdog failure
+
+- The runner now checks watchdog health periodically and attempts to fence and remove identity-validated managed labs after two consecutive failed checks. This protects against continued execution with a failed watchdog but can discard unsaved lab work. A fresh heartbeat may still take up to 45 seconds to become stale, plus the monitor interval.
+- On an authorized disposable iximiuz VM, removing the heartbeat caused the live runner to remove a labelled, non-expired test container after repeated failed checks. Provisioning remains unavailable through the private service; the real browser terminal, editor and end-to-end lifecycle remain unimplemented.
+- The database does not yet reconcile a lab forcibly removed due to watchdog failure, so it could retain a stale READY state. This is an additional admission blocker until reconciliation is wired and tested.
+
+### Day 2 continuation — missing-runtime reconciliation
+
+- The private runner exposes a validated status check, and the worker periodically marks a READY generation FAILED when the runner confirms it is missing or fenced. Engine/status errors do not change the database, and an update is conditional on the generation still matching. PostgreSQL tests cover missing, live, unavailable and stale-generation status; terminal tickets are denied after failure.
+- Reconciliation is periodic, leaving a window in which a removed lab can still be marked READY. Connection-time checks, authenticated transport, real provisioning and browser lifecycle testing remain incomplete; browser admission stays disabled.
 - The in-process expiry scan does not replace the missing independent host watchdog and durable reconciler. The private runner's readiness and provision routes continue to return 503. One-use ticket persistence is implemented and tested, but no authenticated WebSocket bridge is enabled.

@@ -10,6 +10,7 @@ import (
 
 type Runtime interface {
 	Destroy(context.Context, string, int) error
+	Running(context.Context, string, int) (bool, error)
 }
 
 // Handler exposes a private operator-only protocol. Browser admission remains disabled.
@@ -59,5 +60,39 @@ func Handler(runtime Runtime) http.Handler {
 	}
 	mux.HandleFunc("POST /v1/provision", handle(true))
 	mux.HandleFunc("POST /v1/destroy", handle(false))
+	mux.HandleFunc("POST /v1/status", func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, 4096)
+		defer r.Body.Close()
+		var input struct {
+			SessionID  string `json:"sessionId"`
+			Generation int    `json:"generation"`
+		}
+		decoder := json.NewDecoder(r.Body)
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&input) != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		var trailing any
+		if decoder.Decode(&trailing) != io.EOF {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		if _, err := name(input.SessionID, input.Generation); err != nil {
+			http.Error(w, "invalid session", http.StatusBadRequest)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		running, err := runtime.Running(ctx, input.SessionID, input.Generation)
+		if err != nil {
+			http.Error(w, "runner operation failed", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(struct {
+			Running bool `json:"running"`
+		}{running})
+	})
 	return mux
 }

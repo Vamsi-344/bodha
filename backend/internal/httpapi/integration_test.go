@@ -20,8 +20,34 @@ import (
 )
 
 type cleanupRuntime struct {
-	calls int
-	fail  bool
+	calls          int
+	fail           bool
+	provisionFail  bool
+	provisions     int
+	lastGeneration int
+	lastExpires    time.Time
+	running        bool
+	statusFail     bool
+	onStatus       func()
+}
+
+func (r *cleanupRuntime) Running(_ context.Context, _ string, _ int) (bool, error) {
+	if r.statusFail {
+		return false, errors.New("runner unavailable")
+	}
+	if r.onStatus != nil {
+		r.onStatus()
+	}
+	return r.running, nil
+}
+
+func (r *cleanupRuntime) Provision(_ context.Context, _ string, generation int, expires time.Time) error {
+	r.provisions++
+	r.lastGeneration, r.lastExpires = generation, expires
+	if r.provisionFail {
+		return errors.New("runner unavailable")
+	}
+	return nil
 }
 
 func (r *cleanupRuntime) Destroy(_ context.Context, _ string, _ int) error {
@@ -507,6 +533,70 @@ func TestIntegration(t *testing.T) {
 	}
 	if expired, e := store.Get(ctx, ownerID, session2.ID); e != nil || expired.State != "EXPIRED" || expired.Generation != session2.Generation {
 		t.Fatalf("expiry resurrected reset generation: %#v %v", expired, e)
+	}
+	session3, _, err := store.Create(ctx, ownerID, "f17d318c-fb00-4797-a004-2fcdbb73f903", input)
+	if err != nil {
+		t.Fatalf("create provision recovery test: %v", err)
+	}
+	provisioner := &cleanupRuntime{provisionFail: true}
+	if err = store.ProvisionOnce(ctx, provisioner); err == nil {
+		t.Fatal("failed provisioning was accepted")
+	}
+	if provisioner.lastGeneration != session3.Generation || !provisioner.lastExpires.Equal(session3.ExpiresAt) {
+		t.Fatal("worker did not pass the authoritative generation and deadline")
+	}
+	if _, err = db.Exec(ctx, "UPDATE lab_jobs SET lease_until=now()-interval '1 second' WHERE lab_session_id=$1 AND action='PROVISION'", session3.ID); err != nil {
+		t.Fatal(err)
+	}
+	provisioner.provisionFail = false
+	if err = store.ProvisionOnce(ctx, provisioner); err != nil {
+		t.Fatalf("recover provision: %v", err)
+	}
+	if state, e := store.Get(ctx, ownerID, session3.ID); e != nil || state.State != "PROVISIONING" || state.Generation != session3.Generation+1 || provisioner.calls != 1 {
+		t.Fatalf("recovery did not fence old generation: %#v %v", state, e)
+	}
+	if err = store.ProvisionOnce(ctx, provisioner); err != nil {
+		t.Fatalf("provision replacement: %v", err)
+	}
+	if state, e := store.Get(ctx, ownerID, session3.ID); e != nil || state.State != "READY" || provisioner.lastGeneration != session3.Generation+1 || !provisioner.lastExpires.Equal(session3.ExpiresAt) {
+		t.Fatalf("replacement generation not ready: %#v %v", state, e)
+	}
+	provisioner.statusFail = true
+	if err = store.ReconcileReady(ctx, provisioner); err == nil {
+		t.Fatal("runner status error was ignored")
+	}
+	if state, e := store.Get(ctx, ownerID, session3.ID); e != nil || state.State != "READY" {
+		t.Fatalf("runner error changed lab state: %#v %v", state, e)
+	}
+	provisioner.statusFail = false
+	provisioner.running = true
+	if err = store.ReconcileReady(ctx, provisioner); err != nil {
+		t.Fatal(err)
+	}
+	if state, e := store.Get(ctx, ownerID, session3.ID); e != nil || state.State != "READY" {
+		t.Fatalf("running lab was marked failed: %#v %v", state, e)
+	}
+	provisioner.running = false
+	provisioner.onStatus = func() {
+		if _, e := db.Exec(ctx, "UPDATE lab_sessions SET generation=generation+1 WHERE id=$1", session3.ID); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if err = store.ReconcileReady(ctx, provisioner); err != nil {
+		t.Fatal(err)
+	}
+	if state, e := store.Get(ctx, ownerID, session3.ID); e != nil || state.State != "READY" {
+		t.Fatalf("stale status changed replacement generation: %#v %v", state, e)
+	}
+	provisioner.onStatus = nil
+	if err = store.ReconcileReady(ctx, provisioner); err != nil {
+		t.Fatal(err)
+	}
+	if state, e := store.Get(ctx, ownerID, session3.ID); e != nil || state.State != "FAILED" {
+		t.Fatalf("missing lab remained ready: %#v %v", state, e)
+	}
+	if _, err = store.IssueTicket(ctx, ownerID, session3.ID); !errors.Is(err, lab.ErrNotFound) {
+		t.Fatalf("ticket issued for missing lab: %v", err)
 	}
 	body["diagnosticAnswers"] = map[string]string{"dsa-1": "sorted", "dsa-2": "long", "dsa-3": "halve"}
 	w = request("POST", "/api/v1/paths", body, owner, csrf, "http://localhost:3000")

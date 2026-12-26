@@ -28,6 +28,7 @@ type Docker struct {
 	socket           string
 	home             string
 	fenceDir         string
+	healthDir        string
 	run              func(context.Context, ...string) ([]byte, error)
 	termMu           sync.Mutex
 	workspaceMu      sync.Mutex
@@ -70,7 +71,7 @@ func New(socket, home string) (*Docker, error) {
 	if err != nil {
 		return nil, ErrUnsafe
 	}
-	r := &Docker{socket: socket, home: home, fenceDir: fenceDir}
+	r := &Docker{socket: socket, home: home, fenceDir: fenceDir, healthDir: fmt.Sprintf("/run/user/%d", os.Geteuid())}
 	r.run = func(ctx context.Context, args ...string) ([]byte, error) {
 		cmd := exec.CommandContext(ctx, "/usr/bin/docker", args...)
 		cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "XDG_RUNTIME_DIR=" + fmt.Sprintf("/run/user/%d", os.Geteuid()), "DOCKER_HOST=unix://" + socket}
@@ -140,6 +141,20 @@ func (d *Docker) managedRunning(ctx context.Context, id string, generation int) 
 		}
 	}
 	return false, nil
+}
+
+// Running excludes fenced generations even if the engine reports them as live.
+func (d *Docker) Running(ctx context.Context, id string, generation int) (bool, error) {
+	n, err := name(id, generation)
+	if err != nil {
+		return false, err
+	}
+	if _, err = os.Lstat(d.fenceDir + "/" + n + ".stopped"); err == nil {
+		return false, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	return d.managedRunning(ctx, id, generation)
 }
 func sandboxArgs() []string {
 	return []string{"--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=64", "--cpus=0.5", "--memory=384m", "--memory-swap=384m", "--user=10002:10002", "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=32m", "--tmpfs=/workspace:rw,nosuid,nodev,noexec,size=128m,uid=10002,gid=10002,mode=0755", "--workdir=/workspace", "--pull=never"}
@@ -213,6 +228,9 @@ func (d *Docker) Provision(ctx context.Context, id string, generation int, expir
 	if expiresAt.Unix() <= now.Unix() || expiresAt.After(now.Add(30*time.Minute)) {
 		return errors.New("invalid sandbox deadline")
 	}
+	if err = d.WatchdogHealthy(time.Now()); err != nil {
+		return err
+	}
 	if err = d.Check(ctx); err != nil {
 		return err
 	}
@@ -221,6 +239,9 @@ func (d *Docker) Provision(ctx context.Context, id string, generation int, expir
 		return err
 	}
 	defer unlock()
+	if err = d.WatchdogHealthy(time.Now()); err != nil {
+		return err
+	}
 	if _, err = os.Lstat(d.fenceDir + "/" + n + ".stopped"); err == nil {
 		return ErrFenced
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -274,6 +295,36 @@ func (d *Docker) ReapExpiredSession(ctx context.Context, id string, generation i
 		return err
 	}
 	return d.reapExpired(ctx, now, id, generation)
+}
+
+// FenceAll removes only managed, identity-validated sandboxes when the
+// independent watchdog has been unavailable beyond the monitor grace period.
+func (d *Docker) FenceAll(ctx context.Context) error {
+	raw, err := d.run(ctx, "ps", "-a", "--filter", "label=bodha.managed=1", "--format", `{{.Names}} {{.Label "bodha.session"}} {{.Label "bodha.generation"}}`)
+	if err != nil {
+		return err
+	}
+	var failures error
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) != 3 {
+			failures = errors.Join(failures, errors.New("invalid managed resource labels"))
+			continue
+		}
+		generation, parseErr := strconv.Atoi(fields[2])
+		want, identityErr := name(fields[1], generation)
+		if parseErr != nil || identityErr != nil || want != fields[0] {
+			failures = errors.Join(failures, errors.New("invalid managed resource identity"))
+			continue
+		}
+		if err := d.Destroy(ctx, fields[1], generation); err != nil {
+			failures = errors.Join(failures, err)
+		}
+	}
+	return failures
 }
 
 func (d *Docker) reapExpired(ctx context.Context, now time.Time, sessionID string, sessionGeneration int) error {

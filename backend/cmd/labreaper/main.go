@@ -18,7 +18,7 @@ func main() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	if err := runtime.ReapExpired(ctx, time.Now()); err != nil {
+	if err := runtime.ReapAndHeartbeat(ctx); err != nil {
 		log.Fatalf("expiry sweep failed: %v", err)
 	}
 }

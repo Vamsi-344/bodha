@@ -12,6 +12,14 @@ import (
 	"time"
 )
 
+func setHealthyWatchdog(t *testing.T, d *Docker) {
+	t.Helper()
+	d.healthDir = t.TempDir()
+	if err := os.WriteFile(filepath.Join(d.healthDir, watchdogFile), []byte("1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestFixedSandboxAndManagedCleanup(t *testing.T) {
 	var calls [][]string
 	d := &Docker{fenceDir: t.TempDir(), run: func(_ context.Context, args ...string) ([]byte, error) {
@@ -24,6 +32,7 @@ func TestFixedSandboxAndManagedCleanup(t *testing.T) {
 		}
 		return []byte("ok"), nil
 	}}
+	setHealthyWatchdog(t, d)
 	id := "123e4567-e89b-12d3-a456-426614174000"
 	expiresAt := time.Now().Add(29 * time.Minute)
 	if err := d.Provision(context.Background(), id, 1, expiresAt); err != nil {
@@ -131,6 +140,8 @@ func TestDestroyFencesConcurrentProvision(t *testing.T) {
 	}
 	first := &Docker{fenceDir: dir, run: run}
 	second := &Docker{fenceDir: dir, run: run}
+	setHealthyWatchdog(t, first)
+	setHealthyWatchdog(t, second)
 	provisioned := make(chan error, 1)
 	go func() { provisioned <- first.Provision(context.Background(), id, 1, time.Now().Add(time.Minute)) }()
 	<-started
@@ -177,11 +188,28 @@ func TestFailedProvisionFencesAndCleansCreatedContainer(t *testing.T) {
 		}
 		return nil, nil
 	}}
+	setHealthyWatchdog(t, d)
 	if err := d.Provision(context.Background(), id, 1, time.Now().Add(time.Minute)); err == nil || running {
 		t.Fatalf("ambiguous creation was not cleaned: %v", err)
 	}
 	if err := d.Provision(context.Background(), id, 1, time.Now().Add(time.Minute)); !errors.Is(err, ErrFenced) {
 		t.Fatalf("failed generation was not fenced: %v", err)
+	}
+}
+
+func TestRunningRejectsFencedGeneration(t *testing.T) {
+	id := "123e4567-e89b-12d3-a456-426614174000"
+	dir := t.TempDir()
+	resource := "bodha-" + id + "-1"
+	if err := os.WriteFile(filepath.Join(dir, resource+".stopped"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	d := &Docker{fenceDir: dir, run: func(context.Context, ...string) ([]byte, error) {
+		t.Fatal("engine called for fenced generation")
+		return nil, nil
+	}}
+	if running, err := d.Running(context.Background(), id, 1); err != nil || running {
+		t.Fatalf("fenced generation reported running: %v %v", running, err)
 	}
 }
 func TestCheckRejectsUnsafeEngine(t *testing.T) {
@@ -247,5 +275,29 @@ func TestReaperContinuesPastInvalidLabels(t *testing.T) {
 	}}
 	if err := d.ReapExpired(context.Background(), time.Unix(100, 0)); err == nil || !removed {
 		t.Fatalf("expected invalid-label error and removal of valid expired lab: %v, removed=%v", err, removed)
+	}
+}
+
+func TestFenceAllOnlyRemovesValidatedManagedContainers(t *testing.T) {
+	id := "123e4567-e89b-12d3-a456-426614174000"
+	resource := "bodha-" + id + "-1"
+	removed := false
+	d := &Docker{fenceDir: t.TempDir(), run: func(_ context.Context, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case args[0] == "rm":
+			if args[len(args)-1] != resource {
+				t.Fatal("removed unexpected container")
+			}
+			removed = true
+			return nil, nil
+		case strings.Contains(joined, `{{.Label "bodha.generation"}}`):
+			return []byte("unrelated " + id + " 1\n" + resource + " " + id + " 1\n"), nil
+		default:
+			return []byte(resource + "\n"), nil
+		}
+	}}
+	if err := d.FenceAll(context.Background()); err == nil || !removed {
+		t.Fatalf("expected invalid-identity error and valid lab removal: %v, removed=%v", err, removed)
 	}
 }
