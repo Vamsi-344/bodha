@@ -5,13 +5,14 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
 func TestFixedSandboxAndManagedCleanup(t *testing.T) {
 	var calls [][]string
-	d := &Docker{run: func(_ context.Context, args ...string) ([]byte, error) {
+	d := &Docker{fenceDir: t.TempDir(), run: func(_ context.Context, args ...string) ([]byte, error) {
 		calls = append(calls, append([]string(nil), args...))
 		if args[0] == "info" {
 			return []byte(`{"SecurityOptions":["name=seccomp","name=rootless"],"CgroupVersion":"2","CgroupDriver":"systemd"}`), nil
@@ -51,6 +52,92 @@ func TestFixedSandboxAndManagedCleanup(t *testing.T) {
 		}
 	}
 }
+
+func TestDestroyFencesConcurrentProvision(t *testing.T) {
+	dir := t.TempDir()
+	started, release := make(chan struct{}), make(chan struct{})
+	var mu sync.Mutex
+	running := false
+	id := "123e4567-e89b-12d3-a456-426614174000"
+	resource := "bodha-" + id + "-1"
+	run := func(_ context.Context, args ...string) ([]byte, error) {
+		switch {
+		case args[0] == "info":
+			return []byte(`{"SecurityOptions":["name=seccomp","name=rootless"],"CgroupVersion":"2","CgroupDriver":"systemd"}`), nil
+		case args[0] == "run" && args[1] == "-d":
+			close(started)
+			<-release
+			mu.Lock()
+			running = true
+			mu.Unlock()
+		case args[0] == "ps":
+			mu.Lock()
+			defer mu.Unlock()
+			if running {
+				return []byte(resource + "\n"), nil
+			}
+		case args[0] == "rm":
+			mu.Lock()
+			running = false
+			mu.Unlock()
+		}
+		return nil, nil
+	}
+	first := &Docker{fenceDir: dir, run: run}
+	second := &Docker{fenceDir: dir, run: run}
+	provisioned := make(chan error, 1)
+	go func() { provisioned <- first.Provision(context.Background(), id, 1, time.Now().Add(time.Minute)) }()
+	<-started
+	destroyed := make(chan error, 1)
+	go func() { destroyed <- second.Destroy(context.Background(), id, 1) }()
+	select {
+	case err := <-destroyed:
+		t.Fatalf("destroy completed while provision was in flight: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	if err := <-provisioned; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-destroyed; err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	stillRunning := running
+	mu.Unlock()
+	if stillRunning {
+		t.Fatal("sandbox survived destruction")
+	}
+	if err := first.Provision(context.Background(), id, 1, time.Now().Add(time.Minute)); err == nil {
+		t.Fatal("stopped generation was provisioned again")
+	}
+}
+
+func TestFailedProvisionFencesAndCleansCreatedContainer(t *testing.T) {
+	id := "123e4567-e89b-12d3-a456-426614174000"
+	resource := "bodha-" + id + "-1"
+	running := false
+	d := &Docker{fenceDir: t.TempDir(), run: func(_ context.Context, args ...string) ([]byte, error) {
+		switch {
+		case args[0] == "info":
+			return []byte(`{"SecurityOptions":["name=seccomp","name=rootless"],"CgroupVersion":"2","CgroupDriver":"systemd"}`), nil
+		case args[0] == "run" && args[1] == "-d":
+			running = true
+			return nil, errors.New("connection lost after creation")
+		case args[0] == "ps" && running:
+			return []byte(resource + "\n"), nil
+		case args[0] == "rm":
+			running = false
+		}
+		return nil, nil
+	}}
+	if err := d.Provision(context.Background(), id, 1, time.Now().Add(time.Minute)); err == nil || running {
+		t.Fatalf("ambiguous creation was not cleaned: %v", err)
+	}
+	if err := d.Provision(context.Background(), id, 1, time.Now().Add(time.Minute)); !errors.Is(err, ErrFenced) {
+		t.Fatalf("failed generation was not fenced: %v", err)
+	}
+}
 func TestCheckRejectsUnsafeEngine(t *testing.T) {
 	d := &Docker{run: func(context.Context, ...string) ([]byte, error) {
 		return []byte(`{"SecurityOptions":["name=seccomp"],"CgroupVersion":"2","CgroupDriver":"systemd"}`), nil
@@ -74,7 +161,7 @@ func TestReaperOnlyRemovesExpiredManagedResources(t *testing.T) {
 	id := "123e4567-e89b-12d3-a456-426614174000"
 	resource := "bodha-" + id + "-1"
 	removed := false
-	d := &Docker{run: func(_ context.Context, args ...string) ([]byte, error) {
+	d := &Docker{fenceDir: t.TempDir(), run: func(_ context.Context, args ...string) ([]byte, error) {
 		if args[0] == "rm" {
 			removed = true
 			return nil, nil
@@ -101,7 +188,7 @@ func TestReaperContinuesPastInvalidLabels(t *testing.T) {
 	id := "123e4567-e89b-12d3-a456-426614174000"
 	resource := "bodha-" + id + "-1"
 	removed := false
-	d := &Docker{run: func(_ context.Context, args ...string) ([]byte, error) {
+	d := &Docker{fenceDir: t.TempDir(), run: func(_ context.Context, args ...string) ([]byte, error) {
 		switch {
 		case args[0] == "rm":
 			removed = true

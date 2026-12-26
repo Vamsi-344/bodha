@@ -21,10 +21,12 @@ const Image = "python@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e0
 
 var idPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 var ErrUnsafe = errors.New("required sandbox security controls are unavailable")
+var ErrFenced = errors.New("sandbox generation is fenced")
 
 type Docker struct {
 	socket           string
 	home             string
+	fenceDir         string
 	run              func(context.Context, ...string) ([]byte, error)
 	termMu           sync.Mutex
 	workspaceMu      sync.Mutex
@@ -59,7 +61,7 @@ func New(socket, home string) (*Docker, error) {
 	if syscall.Access("/var/run/docker.sock", 2) == nil {
 		return nil, ErrUnsafe
 	}
-	r := &Docker{socket: socket, home: home}
+	r := &Docker{socket: socket, home: home, fenceDir: fmt.Sprintf("/run/user/%d", os.Geteuid())}
 	r.run = func(ctx context.Context, args ...string) ([]byte, error) {
 		cmd := exec.CommandContext(ctx, "/usr/bin/docker", args...)
 		cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "XDG_RUNTIME_DIR=" + fmt.Sprintf("/run/user/%d", os.Geteuid()), "DOCKER_HOST=unix://" + socket}
@@ -165,6 +167,16 @@ func (d *Docker) Provision(ctx context.Context, id string, generation int, expir
 	if err = d.Check(ctx); err != nil {
 		return err
 	}
+	unlock, err := lockRuntime(ctx, d.fenceDir, "bodha-lifecycle.lock")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if _, err = os.Lstat(d.fenceDir + "/" + n + ".stopped"); err == nil {
+		return ErrFenced
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	if expiresAt.Unix() <= time.Now().Unix() {
 		return errors.New("sandbox deadline elapsed")
 	}
@@ -172,7 +184,9 @@ func (d *Docker) Provision(ctx context.Context, id string, generation int, expir
 	args := append([]string{"run", "-d", "--name", n, "--label", "bodha.managed=1", "--label", "bodha.session=" + id, "--label", "bodha.generation=" + strconv.Itoa(generation), "--label", "bodha.expires=" + expires, "--env", "BODHA_DEADLINE=" + expires}, sandboxArgs()...)
 	args = append(args, Image, "python", "-c", starter)
 	if _, err = d.run(ctx, args...); err != nil {
-		return err
+		cleanup, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		return errors.Join(err, d.destroyLocked(cleanup, id, generation, n))
 	}
 	deadline := time.NewTimer(5 * time.Second)
 	defer deadline.Stop()
@@ -184,7 +198,7 @@ func (d *Docker) Provision(ctx context.Context, id string, generation int, expir
 			err = errors.New("sandbox deadline elapsed")
 			cleanup, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			return errors.Join(err, d.Destroy(cleanup, id, generation))
+			return errors.Join(err, d.destroyLocked(cleanup, id, generation, n))
 		}
 		select {
 		case <-ctx.Done():
@@ -196,7 +210,7 @@ func (d *Docker) Provision(ctx context.Context, id string, generation int, expir
 		}
 		cleanup, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		return errors.Join(err, d.Destroy(cleanup, id, generation))
+		return errors.Join(err, d.destroyLocked(cleanup, id, generation, n))
 	}
 }
 
@@ -264,6 +278,29 @@ func (d *Docker) reapExpired(ctx context.Context, now time.Time, sessionID strin
 // Destroy removes only the exact managed resource for this session generation.
 func (d *Docker) Destroy(ctx context.Context, id string, generation int) error {
 	n, err := name(id, generation)
+	if err != nil {
+		return err
+	}
+	unlock, err := lockRuntime(ctx, d.fenceDir, "bodha-lifecycle.lock")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return d.destroyLocked(ctx, id, generation, n)
+}
+
+func (d *Docker) destroyLocked(ctx context.Context, id string, generation int, n string) error {
+	marker := d.fenceDir + "/" + n + ".stopped"
+	file, err := os.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
+	if err == nil {
+		err = file.Close()
+	} else if errors.Is(err, os.ErrExist) {
+		info, statErr := os.Lstat(marker)
+		if statErr != nil || !info.Mode().IsRegular() {
+			return errors.New("invalid sandbox fence")
+		}
+		err = nil
+	}
 	if err != nil {
 		return err
 	}

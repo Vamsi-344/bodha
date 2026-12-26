@@ -244,6 +244,10 @@ assert count == 1, 'unexpected number of terminal shells: '+str(count)`)
 	if err = r.Destroy(ctx, id, 1); err != nil {
 		return fmt.Errorf("cleanup failed: %w", err)
 	}
+	if err = other.Provision(ctx, id, 1, time.Now().Add(time.Minute)); !errors.Is(err, runner.ErrFenced) {
+		return fmt.Errorf("stopped generation was not fenced across runner instances: %w", err)
+	}
+	fmt.Println("stopped generation fence across runner instances: passed")
 	if err = r.Provision(ctx, id, 2, time.Now().Add(29*time.Minute)); err != nil {
 		return fmt.Errorf("reset provision failed: %w", err)
 	}

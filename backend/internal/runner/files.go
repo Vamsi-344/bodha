@@ -118,7 +118,11 @@ func runtimeDir() string { return "/run/user/" + strconv.Itoa(os.Geteuid()) }
 // All runner instances on the host serialize workspace operations through the
 // private runtime directory. The learner never has access to this lock file.
 func lockWorkspace(ctx context.Context) (func(), error) {
-	fd, err := syscall.Open(runtimeDir()+"/bodha-workspace.lock", syscall.O_CREAT|syscall.O_RDWR|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0600)
+	return lockRuntime(ctx, runtimeDir(), "bodha-workspace.lock")
+}
+
+func lockRuntime(ctx context.Context, dir, filename string) (func(), error) {
+	fd, err := syscall.Open(dir+"/"+filename, syscall.O_CREAT|syscall.O_RDWR|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return nil, err
 	}
