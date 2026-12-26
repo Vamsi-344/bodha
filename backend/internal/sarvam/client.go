@@ -51,7 +51,7 @@ func (c Client) Chat(ctx context.Context, question string) (string, error) {
 	if len(question) == 0 || len(question) > 8000 {
 		return "", errors.New("invalid question")
 	}
-	payload, _ := json.Marshal(map[string]any{"model": "sarvam-105b", "messages": []map[string]string{{"role": "user", "content": question}}, "max_tokens": 450, "stream": false})
+	payload, _ := json.Marshal(map[string]any{"model": "sarvam-105b", "messages": []map[string]string{{"role": "user", "content": question}}, "reasoning_effort": "none", "max_tokens": 1024, "stream": false})
 	var out struct {
 		Choices []struct {
 			Message struct {

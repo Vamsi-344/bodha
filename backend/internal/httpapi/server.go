@@ -18,12 +18,14 @@ import (
 )
 
 type Server struct {
-	DB       *pgxpool.Pool
-	Catalog  catalog.Catalog
-	Origin   string
-	Secure   bool
-	mu       sync.Mutex
-	attempts map[string][]time.Time
+	DB        *pgxpool.Pool
+	Catalog   catalog.Catalog
+	Origin    string
+	Secure    bool
+	Terminal  TerminalGateway
+	Workspace WorkspaceGateway
+	mu        sync.Mutex
+	attempts  map[string][]time.Time
 }
 type account struct{ ID, Email, Language string }
 
@@ -35,7 +37,11 @@ func (s *Server) Router() *gin.Engine {
 	}
 	r.Use(gin.Recovery())
 	r.Use(func(c *gin.Context) {
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10)
+		limit := int64(64 << 10)
+		if c.Request.Method == http.MethodPut && strings.HasPrefix(c.Request.URL.Path, "/api/v1/labs/") && strings.HasSuffix(c.Request.URL.Path, "/files/solution.py") {
+			limit = 512 << 10
+		}
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 		c.Header("Cache-Control", "no-store")
 		if c.Request.Method != "GET" && c.Request.Header.Get("Origin") != s.Origin {
 			fail(c, 403, "ORIGIN", "Invalid origin")
@@ -64,7 +70,56 @@ func (s *Server) Router() *gin.Engine {
 	v.GET("/paths/:id", s.getPath)
 	v.POST("/labs", s.createLab)
 	v.GET("/labs/:id", s.getLab)
+	v.POST("/labs/:id/reset", s.resetLab)
+	v.POST("/labs/:id/stop", s.stopLab)
+	v.POST("/labs/:id/terminal-ticket", s.issueTerminalTicket)
+	v.GET("/labs/:id/terminal", s.terminalSocket)
+	v.GET("/labs/:id/files/:path", s.readLabFile)
+	v.PUT("/labs/:id/files/:path", s.writeLabFile)
 	return r
+}
+
+func (s *Server) resetLab(c *gin.Context) {
+	a, _, ok := s.session(c, true)
+	if !ok {
+		return
+	}
+	if _, ok = s.readyTerminal(c, a.ID, c.Param("id")); !ok {
+		fail(c, 503, "LAB_UNAVAILABLE", "Lab is unavailable")
+		return
+	}
+	store := lab.Store{DB: s.DB}
+	if err := store.RequestReset(c, a.ID, c.Param("id")); err != nil {
+		fail(c, 503, "LAB_UNAVAILABLE", "Could not reset lab")
+		return
+	}
+	session, err := store.Get(c, a.ID, c.Param("id"))
+	if err != nil {
+		fail(c, 503, "DATABASE_UNAVAILABLE", "Could not load lab")
+		return
+	}
+	c.JSON(http.StatusAccepted, session)
+}
+
+func (s *Server) stopLab(c *gin.Context) {
+	a, _, ok := s.session(c, true)
+	if !ok {
+		return
+	}
+	store := lab.Store{DB: s.DB}
+	if err := store.RequestStop(c, a.ID, c.Param("id")); errors.Is(err, lab.ErrNotFound) {
+		fail(c, 404, "NOT_FOUND", "Lab not found")
+		return
+	} else if err != nil {
+		fail(c, 503, "DATABASE_UNAVAILABLE", "Could not stop lab")
+		return
+	}
+	session, err := store.Get(c, a.ID, c.Param("id"))
+	if err != nil {
+		fail(c, 503, "DATABASE_UNAVAILABLE", "Could not load lab")
+		return
+	}
+	c.JSON(http.StatusAccepted, session)
 }
 
 func (s *Server) createLab(c *gin.Context) {
@@ -73,7 +128,7 @@ func (s *Server) createLab(c *gin.Context) {
 		return
 	}
 	var in lab.CreateInput
-	if c.ShouldBindJSON(&in) != nil || in.ChallengeVersion != 1 || (in.ChallengeID != "dsa-binary-search" && in.ChallengeID != "dsa-boundary-search") {
+	if c.ShouldBindJSON(&in) != nil || in.ChallengeVersion != 1 || in.ChallengeID != "dsa-binary-search" {
 		fail(c, 400, "INVALID_INPUT", "Choose an available Python challenge")
 		return
 	}
@@ -86,8 +141,30 @@ func (s *Server) createLab(c *gin.Context) {
 		fail(c, 404, "NOT_FOUND", "Challenge not found in your path")
 		return
 	}
-	// No runtime is enabled until a separately isolated runner passes all gates.
-	fail(c, 503, "LAB_UNAVAILABLE", "Secure lab runner is not available yet")
+	if s.Terminal == nil {
+		fail(c, 503, "LAB_UNAVAILABLE", "Secure lab runner is not available yet")
+		return
+	}
+	ready, err := s.Terminal.Ready(c)
+	if err != nil || !ready {
+		fail(c, 503, "LAB_UNAVAILABLE", "Secure lab runner is not available yet")
+		return
+	}
+	session, _, err := (lab.Store{DB: s.DB, MaxActive: 3}).Create(c, a.ID, c.GetHeader("Idempotency-Key"), in)
+	switch {
+	case errors.Is(err, lab.ErrInvalid):
+		fail(c, 400, "INVALID_INPUT", "Provide a valid idempotency key")
+	case errors.Is(err, lab.ErrNotFound):
+		fail(c, 404, "NOT_FOUND", "Challenge not found in your path")
+	case errors.Is(err, lab.ErrConflict):
+		fail(c, 409, "IDEMPOTENCY_CONFLICT", "This request key was used for a different lab")
+	case errors.Is(err, lab.ErrCapacity):
+		fail(c, 409, "LAB_CAPACITY", "No lab slot is available")
+	case err != nil:
+		fail(c, 503, "DATABASE_UNAVAILABLE", "Could not create lab")
+	default:
+		c.JSON(http.StatusAccepted, session)
+	}
 }
 
 func (s *Server) getLab(c *gin.Context) {

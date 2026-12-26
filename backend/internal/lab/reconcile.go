@@ -6,7 +6,7 @@ type StatusRuntime interface {
 	Running(context.Context, string, int) (bool, error)
 }
 
-// ReconcileReady revokes READY when a trusted runner confirms the sandbox is gone.
+// ReconcileReady reserves cleanup when a trusted runner confirms a sandbox is gone.
 func (s Store) ReconcileReady(ctx context.Context, runtime StatusRuntime) error {
 	rows, err := s.DB.Query(ctx, `SELECT id::text,generation FROM lab_sessions WHERE state='READY'`)
 	if err != nil {
@@ -36,8 +36,13 @@ func (s Store) ReconcileReady(ctx context.Context, runtime StatusRuntime) error 
 			return err
 		}
 		if !running {
-			if _, err = s.DB.Exec(ctx, `UPDATE lab_sessions SET state='FAILED',error_code='RUNTIME_MISSING',updated_at=clock_timestamp()
-			 WHERE id=$1 AND generation=$2 AND state='READY'`, lab.id, lab.generation); err != nil {
+			if _, err = s.DB.Exec(ctx, `WITH missing AS (
+			 UPDATE lab_sessions SET state='STOPPING',error_code='RUNTIME_MISSING',updated_at=clock_timestamp()
+			 WHERE id=$1 AND generation=$2 AND state='READY' RETURNING id,generation
+			) INSERT INTO lab_jobs(lab_session_id,generation,action)
+			 SELECT id,generation,'STOP' FROM missing
+			 ON CONFLICT (lab_session_id,generation,action) DO UPDATE SET state='PENDING',run_after=now(),lease_token=NULL,lease_until=NULL
+			 WHERE lab_jobs.state IN ('DONE','CANCELED')`, lab.id, lab.generation); err != nil {
 				return err
 			}
 		}

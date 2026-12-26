@@ -3,21 +3,73 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"bodha/backend/internal/auth"
 	"bodha/backend/internal/catalog"
 	"bodha/backend/internal/lab"
+	"bodha/backend/internal/runner"
+	"github.com/gorilla/websocket"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+type testWorkspaceGateway struct {
+	mu      sync.Mutex
+	content string
+	started chan struct{}
+	release chan struct{}
+}
+
+func (w *testWorkspaceGateway) current() runner.WorkspaceFile {
+	hash := sha256.Sum256([]byte(w.content))
+	return runner.WorkspaceFile{Path: "solution.py", Content: w.content, Revision: hex.EncodeToString(hash[:])}
+}
+func (w *testWorkspaceGateway) ReadFile(context.Context, string, int, string) (runner.WorkspaceFile, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.current(), nil
+}
+func (w *testWorkspaceGateway) WriteFile(_ context.Context, _ string, _ int, _, content, revision string) (runner.WorkspaceFile, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if revision != w.current().Revision {
+		return runner.WorkspaceFile{}, runner.ErrFileConflict
+	}
+	if w.started != nil {
+		close(w.started)
+		<-w.release
+	}
+	w.content = content
+	return w.current(), nil
+}
+
+type testTerminalGateway struct {
+	url   string
+	opens atomic.Int32
+	ready atomic.Bool
+}
+
+func (g *testTerminalGateway) Ready(context.Context) (bool, error) { return g.ready.Load(), nil }
+func (g *testTerminalGateway) Running(context.Context, string, int) (bool, error) {
+	return true, nil
+}
+func (g *testTerminalGateway) OpenTerminal(ctx context.Context, _ string, _ int) (*websocket.Conn, error) {
+	g.opens.Add(1)
+	conn, _, err := websocket.DefaultDialer.DialContext(ctx, g.url, nil)
+	return conn, err
+}
 
 type cleanupRuntime struct {
 	calls          int
@@ -181,7 +233,27 @@ func TestIntegration(t *testing.T) {
 	if e = catalog.Sync(ctx, db, changed); e == nil {
 		t.Fatal("catalog version mutation should fail")
 	}
-	router := (&Server{DB: db, Catalog: cat, Origin: "http://localhost:3000"}).Router()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if conn.WriteJSON(map[string]string{"type": "status", "state": "ready"}) != nil {
+			return
+		}
+		for {
+			kind, data, err := conn.ReadMessage()
+			if err != nil || conn.WriteMessage(kind, data) != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	gateway := &testTerminalGateway{url: "ws" + strings.TrimPrefix(upstream.URL, "http")}
+	workspace := &testWorkspaceGateway{content: "initial"}
+	router := (&Server{DB: db, Catalog: cat, Origin: "http://localhost:3000", Terminal: gateway, Workspace: workspace}).Router()
 	request := func(method, path string, body any, cookies []*http.Cookie, csrf, origin string) *httptest.ResponseRecorder {
 		var b bytes.Buffer
 		if body != nil {
@@ -286,7 +358,7 @@ func TestIntegration(t *testing.T) {
 		t.Fatalf("capacity limit: %v", err)
 	}
 	changedInput := input
-	changedInput.ChallengeID = "dsa-boundary-search"
+	changedInput.PathID = "dcff208a-fdc4-4bf9-bfa7-3608b7f3ec94"
 	if _, _, err := store.Create(ctx, ownerID, key, changedInput); !errors.Is(err, lab.ErrConflict) {
 		t.Fatalf("idempotency mismatch: %v", err)
 	}
@@ -561,6 +633,157 @@ func TestIntegration(t *testing.T) {
 	if state, e := store.Get(ctx, ownerID, session3.ID); e != nil || state.State != "READY" || provisioner.lastGeneration != session3.Generation+1 || !provisioner.lastExpires.Equal(session3.ExpiresAt) {
 		t.Fatalf("replacement generation not ready: %#v %v", state, e)
 	}
+	gateway.ready.Store(true)
+	filePath := "/api/v1/labs/" + session3.ID + "/files/solution.py"
+	if w = request("GET", filePath, nil, other, "", ""); w.Code != 503 {
+		t.Fatalf("cross-owner workspace read: %d", w.Code)
+	}
+	w = request("GET", filePath, nil, owner, "", "")
+	var file runner.WorkspaceFile
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &file) != nil || file.Content != "initial" {
+		t.Fatalf("workspace read: %d %s", w.Code, w.Body)
+	}
+	if w = request("PUT", filePath, map[string]string{"content": "changed", "revision": file.Revision}, owner, "wrong", "http://localhost:3000"); w.Code != 403 {
+		t.Fatalf("workspace write without CSRF: %d", w.Code)
+	}
+	if w = request("PUT", filePath, map[string]string{"content": "changed", "revision": strings.Repeat("0", 64)}, owner, csrf, "http://localhost:3000"); w.Code != 409 {
+		t.Fatalf("stale workspace revision: %d", w.Code)
+	}
+	if w = request("PUT", filePath, map[string]string{"revision": file.Revision}, owner, csrf, "http://localhost:3000"); w.Code != 400 {
+		t.Fatalf("missing content accepted: %d", w.Code)
+	}
+	workspace.started, workspace.release = make(chan struct{}), make(chan struct{})
+	writeDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		writeDone <- request("PUT", filePath, map[string]string{"content": "changed", "revision": file.Revision}, owner, csrf, "http://localhost:3000")
+	}()
+	<-workspace.started
+	resetDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		resetDone <- request("POST", "/api/v1/labs/"+session3.ID+"/reset", map[string]string{}, owner, csrf, "http://localhost:3000")
+	}()
+	select {
+	case response := <-resetDone:
+		t.Fatalf("reset raced an in-flight save: %d", response.Code)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(workspace.release)
+	if response := <-writeDone; response.Code != 200 {
+		t.Fatalf("workspace save: %d %s", response.Code, response.Body)
+	}
+	if response := <-resetDone; response.Code != http.StatusAccepted {
+		t.Fatalf("reset after save: %d %s", response.Code, response.Body)
+	}
+	workspace.started, workspace.release = nil, nil
+	if err = store.CleanupOnce(ctx, provisioner); err != nil {
+		t.Fatalf("reset cleanup after save: %v", err)
+	}
+	if err = store.ProvisionOnce(ctx, provisioner); err != nil {
+		t.Fatalf("reset provision after save: %v", err)
+	}
+	ticketPath := "/api/v1/labs/" + session3.ID + "/terminal-ticket"
+	if w = request("POST", ticketPath, map[string]string{}, other, otherCSRF, "http://localhost:3000"); w.Code != 503 {
+		t.Fatalf("cross-owner terminal ticket: %d", w.Code)
+	}
+	if w = request("POST", ticketPath, map[string]string{}, owner, "wrong", "http://localhost:3000"); w.Code != 403 {
+		t.Fatalf("terminal ticket without CSRF: %d", w.Code)
+	}
+	w = request("POST", ticketPath, map[string]string{}, owner, csrf, "http://localhost:3000")
+	var issued struct {
+		Ticket string `json:"ticket"`
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &issued) != nil || issued.Ticket == "" {
+		t.Fatalf("issue terminal ticket: %d %s", w.Code, w.Body)
+	}
+	public := httptest.NewServer(router)
+	defer public.Close()
+	wsURL := "ws" + strings.TrimPrefix(public.URL, "http") + "/api/v1/labs/" + session3.ID + "/terminal"
+	var cookieParts []string
+	for _, cookie := range owner {
+		cookieParts = append(cookieParts, cookie.Name+"="+cookie.Value)
+	}
+	headers := http.Header{"Cookie": []string{strings.Join(cookieParts, "; ")}, "Origin": []string{"https://untrusted.example"}}
+	if bad, response, e := websocket.DefaultDialer.Dial(wsURL, headers); e == nil || response == nil || response.StatusCode != 403 {
+		if bad != nil {
+			bad.Close()
+		}
+		t.Fatal("cross-origin terminal handshake accepted")
+	}
+	headers.Set("Origin", "http://localhost:3000")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, headers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(6 * time.Second))
+	if err = conn.WriteJSON(map[string]string{"type": "ticket", "ticket": issued.Ticket}); err != nil {
+		t.Fatal(err)
+	}
+	var frame map[string]string
+	if err = conn.ReadJSON(&frame); err != nil || frame["state"] != "ready" {
+		t.Fatalf("terminal ready: %#v %v", frame, err)
+	}
+	if err = conn.WriteJSON(map[string]string{"type": "input", "data": "pwd\n"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = conn.ReadJSON(&frame); err != nil || frame["data"] != "pwd\n" {
+		t.Fatalf("terminal relay: %#v %v", frame, err)
+	}
+	replayConn, _, err := websocket.DefaultDialer.Dial(wsURL, headers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = replayConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if err = replayConn.WriteJSON(map[string]string{"type": "ticket", "ticket": issued.Ticket}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = replayConn.ReadMessage(); err == nil || gateway.opens.Load() != 1 {
+		t.Fatal("replayed ticket reached terminal")
+	}
+	_ = replayConn.Close()
+	if _, err = db.Exec(ctx, "UPDATE lab_sessions SET state='RESETTING' WHERE id=$1", session3.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = conn.ReadMessage(); err == nil {
+		t.Fatal("terminal stayed open after reset")
+	}
+	if _, err = db.Exec(ctx, "UPDATE lab_sessions SET state='READY' WHERE id=$1", session3.ID); err != nil {
+		t.Fatal(err)
+	}
+	w = request("POST", ticketPath, map[string]string{}, owner, csrf, "http://localhost:3000")
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &issued) != nil {
+		t.Fatalf("issue second terminal ticket: %d", w.Code)
+	}
+	revokedConn, _, err := websocket.DefaultDialer.Dial(wsURL, headers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = revokedConn.SetReadDeadline(time.Now().Add(6 * time.Second))
+	if err = revokedConn.WriteJSON(map[string]string{"type": "ticket", "ticket": issued.Ticket}); err != nil {
+		t.Fatal(err)
+	}
+	if err = revokedConn.ReadJSON(&frame); err != nil || frame["state"] != "ready" {
+		t.Fatalf("second terminal ready: %v", err)
+	}
+	var sessionCookie string
+	for _, cookie := range owner {
+		if cookie.Name == "bodha_session" {
+			sessionCookie = cookie.Value
+		}
+	}
+	if sessionCookie == "" {
+		t.Fatal("session cookie missing")
+	}
+	if _, err = db.Exec(ctx, "UPDATE sessions SET revoked_at=now() WHERE token_hash=$1", auth.HashToken(sessionCookie)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = revokedConn.ReadMessage(); err == nil {
+		t.Fatal("terminal stayed open after session revocation")
+	}
+	_ = revokedConn.Close()
+	if _, err = db.Exec(ctx, "UPDATE sessions SET revoked_at=NULL WHERE token_hash=$1", auth.HashToken(sessionCookie)); err != nil {
+		t.Fatal(err)
+	}
 	provisioner.statusFail = true
 	if err = store.ReconcileReady(ctx, provisioner); err == nil {
 		t.Fatal("runner status error was ignored")
@@ -592,11 +815,66 @@ func TestIntegration(t *testing.T) {
 	if err = store.ReconcileReady(ctx, provisioner); err != nil {
 		t.Fatal(err)
 	}
-	if state, e := store.Get(ctx, ownerID, session3.ID); e != nil || state.State != "FAILED" {
-		t.Fatalf("missing lab remained ready: %#v %v", state, e)
+	if state, e := store.Get(ctx, ownerID, session3.ID); e != nil || state.State != "STOPPING" {
+		t.Fatalf("missing lab did not reserve cleanup: %#v %v", state, e)
 	}
 	if _, err = store.IssueTicket(ctx, ownerID, session3.ID); !errors.Is(err, lab.ErrNotFound) {
 		t.Fatalf("ticket issued for missing lab: %v", err)
+	}
+	if err = store.CleanupOnce(ctx, provisioner); err != nil {
+		t.Fatalf("missing lab cleanup: %v", err)
+	}
+	if state, e := store.Get(ctx, ownerID, session3.ID); e != nil || state.State != "FAILED" {
+		t.Fatalf("missing lab cleanup did not finalize failure: %#v %v", state, e)
+	}
+	stopPath := "/api/v1/labs/" + session3.ID + "/stop"
+	if w = request("POST", stopPath, map[string]string{}, other, otherCSRF, "http://localhost:3000"); w.Code != 404 {
+		t.Fatalf("cross-owner stop: %d", w.Code)
+	}
+	if w = request("POST", stopPath, map[string]string{}, owner, "wrong", "http://localhost:3000"); w.Code != 403 {
+		t.Fatalf("stop without CSRF: %d", w.Code)
+	}
+	for i := 0; i < 2; i++ {
+		if w = request("POST", stopPath, map[string]string{}, owner, csrf, "http://localhost:3000"); w.Code != 202 {
+			t.Fatalf("stop request: %d %s", w.Code, w.Body)
+		}
+	}
+	if err = store.CleanupOnce(ctx, provisioner); err != nil {
+		t.Fatalf("stop cleanup: %v", err)
+	}
+	if state, e := store.Get(ctx, ownerID, session3.ID); e != nil || state.State != "STOPPED" {
+		t.Fatalf("stopped lab not finalized: %#v %v", state, e)
+	}
+	createRequest := func(key string, body lab.CreateInput) *httptest.ResponseRecorder {
+		data, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/labs", bytes.NewReader(data))
+		for _, cookie := range owner {
+			req.AddCookie(cookie)
+		}
+		req.Header.Set("Origin", "http://localhost:3000")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CSRF-Token", csrf)
+		req.Header.Set("Idempotency-Key", key)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, req)
+		return response
+	}
+	if response := createRequest("", input); response.Code != 400 {
+		t.Fatalf("missing idempotency key accepted: %d", response.Code)
+	}
+	newKey := "0c21ae3c-ea4b-4672-9a98-1f77bfc0f240"
+	created := createRequest(newKey, input)
+	var apiLab lab.Session
+	if created.Code != 202 || json.Unmarshal(created.Body.Bytes(), &apiLab) != nil || apiLab.State != "QUEUED" {
+		t.Fatalf("create lab API: %d %s", created.Code, created.Body)
+	}
+	again := createRequest(newKey, input)
+	var repeated lab.Session
+	if again.Code != 202 || json.Unmarshal(again.Body.Bytes(), &repeated) != nil || repeated.ID != apiLab.ID {
+		t.Fatalf("idempotent lab API retry: %d %s", again.Code, again.Body)
+	}
+	if response := createRequest(newKey, changedInput); response.Code != 404 {
+		t.Fatalf("unowned path accepted: %d %s", response.Code, response.Body)
 	}
 	body["diagnosticAnswers"] = map[string]string{"dsa-1": "sorted", "dsa-2": "long", "dsa-3": "halve"}
 	w = request("POST", "/api/v1/paths", body, owner, csrf, "http://localhost:3000")

@@ -133,7 +133,7 @@ Complete Day 1: implement strict YAML manifests and persistence, PostgreSQL migr
 
 ### Day 2 continuation — missing-runtime reconciliation
 
-- The private runner exposes a validated status check, and the worker periodically marks a READY generation FAILED when the runner confirms it is missing or fenced. Engine/status errors do not change the database, and an update is conditional on the generation still matching. PostgreSQL tests cover missing, live, unavailable and stale-generation status; terminal tickets are denied after failure.
+- The private runner exposes a validated status check, and the worker periodically moves a confirmed missing or fenced READY generation to STOPPING and queues cleanup before marking it FAILED. Engine/status errors do not change the database, and the transition is conditional on the generation still matching. PostgreSQL tests cover missing, live, unavailable and stale-generation status; terminal tickets are denied after readiness is revoked.
 - Reconciliation is periodic, leaving a window in which a removed lab can still be marked READY. Connection-time checks, authenticated transport, real provisioning and browser lifecycle testing remain incomplete; browser admission stays disabled.
 
 ### Day 2 continuation — terminal ownership recovery
@@ -142,3 +142,9 @@ Complete Day 1: implement strict YAML manifests and persistence, PostgreSQL migr
 - On authorized iximiuz VMs, the scoped direct test removed an orphaned terminal-user process. A separate real runner startup test removed an orphan process and rejected a second runner and an alternate home directory. The existing PTY, file, reset and deadline checks also passed. These were runner tests, not browser terminal tests.
 - Authenticated WebSocket transport, editor integration, enabled provisioning and the full browser lifecycle remain unfinished. Browser admission remains disabled.
 - The in-process expiry scan does not replace the missing independent host watchdog and durable reconciler. The private runner's readiness and provision routes continue to return 503. One-use ticket persistence is implemented and tested, but no authenticated WebSocket bridge is enabled.
+
+### Day 2 continuation — editor and terminal bridge
+
+- Added a browser editor and terminal, owner-scoped file operations with revision conflict handling, and a one-use ticket and authenticated WebSocket bridge. The private runner transports are implemented but deliberately not mounted; runner readiness and provisioning still return 503. Only the binary-search exercise is offered because it is the only implemented starter template.
+- On a disposable iximiuz Ubuntu VM with a dedicated rootless Docker account and independent watchdog, the real runner passed isolation, file revision and traversal checks, private Unix-socket file and terminal transport, PTY I/O and reconnect, reset, deadline and cleanup checks. Separately, database-backed API tests passed on the VM using a test gateway; they do not prove a browser-to-real-runner lifecycle.
+- Backend race tests and the web lint and production build passed locally. A real browser lifecycle, the required 10-minute idle timeout, and remaining dedicated-host security gates are still required before enabling lab admission.

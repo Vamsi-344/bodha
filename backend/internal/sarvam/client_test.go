@@ -16,7 +16,7 @@ func TestContracts(t *testing.T) {
 		switch r.URL.Path {
 		case "/v2/chat/completions":
 			var p map[string]any
-			if json.NewDecoder(r.Body).Decode(&p) != nil || p["model"] != "sarvam-105b" || p["stream"] != false {
+			if json.NewDecoder(r.Body).Decode(&p) != nil || p["model"] != "sarvam-105b" || p["stream"] != false || p["reasoning_effort"] != "none" || p["max_tokens"] != float64(1024) {
 				t.Error("invalid chat payload")
 			}
 			w.Write([]byte(`{"choices":[{"message":{"content":"hint"}}]}`))

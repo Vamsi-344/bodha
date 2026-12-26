@@ -502,11 +502,8 @@ footer {
 }
 .workspace-layout {
   display: grid;
-  grid-template-columns: minmax(190px, 250px) minmax(0, 1fr) minmax(
-      220px,
-      280px
-    );
-  max-width: 1500px;
+  grid-template-columns: minmax(180px, 220px) minmax(280px, 1fr) minmax(360px, 1.15fr);
+  max-width: 1680px;
   margin: auto;
   min-height: calc(100vh - 72px);
 }
@@ -576,6 +573,44 @@ footer {
   font: 400 29px/1.2 var(--serif);
   margin: 22px 0 12px;
 }
+.practice-editor, .practice-terminal {
+  margin-top: 24px;
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+.practice-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  background: #eef1e9;
+  color: #344b38;
+  font-size: 12px;
+}
+.practice-bar h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+}
+.practice-bar button {
+  border: 1px solid #77907a;
+  background: #f9faf6;
+  color: #284b32;
+  padding: 5px 12px;
+  cursor: pointer;
+}
+.practice-bar button:disabled { opacity: 0.55; cursor: not-allowed; }
+.practice-actions { display: flex; gap: 14px; margin-top: 20px; }
+.practice-actions button { border: 0; padding: 0; background: transparent; color: var(--green); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.practice-actions button:disabled { opacity: 0.55; cursor: not-allowed; }
+.terminal-screen {
+  min-height: 220px;
+  height: 220px;
+  padding: 10px;
+  background: #202a23;
+}
+.practice-message { font-size: 13px; }
 .workspace-lab p:not(.workspace-label) {
   color: var(--muted);
   line-height: 1.7;

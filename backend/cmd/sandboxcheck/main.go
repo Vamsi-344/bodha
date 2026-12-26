@@ -8,13 +8,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
 	"bodha/backend/internal/runner"
+	"bodha/backend/internal/runnerclient"
+	"github.com/gorilla/websocket"
 )
 
 func main() {
@@ -108,6 +113,10 @@ Path('/tmp/bodha-terminal-test').write_text('ok')`)
 		return fmt.Errorf("concurrent editor revisions not serialized: %v, %v", firstWrite, secondWrite)
 	}
 	fmt.Println("cross-instance editor conflict: passed")
+	if err = checkPrivateWorkspace(ctx, r, id); err != nil {
+		return fmt.Errorf("private workspace transport failed: %w", err)
+	}
+	fmt.Println("private Unix-socket workspace transport: passed")
 	cmd = exec.CommandContext(ctx, "/usr/bin/docker", "exec", name, "python", "-c", `import os
 os.rename('/workspace/solution.py','/workspace/backup.py')
 os.symlink('/etc/passwd','/workspace/solution.py')`)
@@ -267,6 +276,10 @@ for p in os.listdir('/proc'):
 		return fmt.Errorf("orphan terminal still running: %w", err)
 	}
 	fmt.Println("orphan terminal recovery: passed")
+	if err = checkPrivateTerminal(ctx, r, id); err != nil {
+		return fmt.Errorf("private terminal transport failed: %w", err)
+	}
+	fmt.Println("private Unix-socket terminal transport: passed")
 	if err = r.Destroy(ctx, id, 1); err != nil {
 		return fmt.Errorf("cleanup failed: %w", err)
 	}
@@ -338,12 +351,120 @@ print('reset restored starter: passed')`)
 	case <-time.After(time.Until(time.Unix(expiresAt.Unix(), 0).Add(3 * time.Second))):
 	}
 	running, err := inspect("{{.State.Running}}")
-	if err != nil || running != "false" {
-		return errors.New("sandbox still running after deadline without a reaper")
+	if err != nil {
+		cmd = exec.CommandContext(ctx, "/usr/bin/docker", "ps", "-a", "--filter", "name=^/"+name+"$", "--format", "{{.Names}}")
+		cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME"), "XDG_RUNTIME_DIR=" + fmt.Sprintf("/run/user/%d", os.Geteuid()), "DOCKER_HOST=unix://" + socket}
+		remaining, listErr := cmd.Output()
+		if listErr != nil || strings.TrimSpace(string(remaining)) != "" {
+			return errors.New("deadline sandbox state could not be verified")
+		}
+		fmt.Println("authoritative deadline and watchdog cleanup: passed")
+	} else {
+		if running != "false" {
+			return errors.New("sandbox still running after deadline")
+		}
+		fmt.Println("authoritative deadline and independent container exit: passed")
 	}
-	fmt.Println("authoritative deadline and independent container exit: passed")
 	fmt.Println("destroy: passed")
 	return nil
+}
+
+func checkPrivateWorkspace(ctx context.Context, runtime *runner.Docker, id string) error {
+	dir, err := os.MkdirTemp(fmt.Sprintf("/run/user/%d", os.Geteuid()), "bodha-file-test-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "workspace.sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	if err = os.Chmod(path, 0600); err != nil {
+		return err
+	}
+	server := &http.Server{Handler: http.StripPrefix("/v1/file", runner.PrivateWorkspaceHandler(runtime)), ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = server.Serve(listener) }()
+	defer server.Close()
+	client, err := runnerclient.New(path)
+	if err != nil {
+		return err
+	}
+	file, err := client.ReadFile(ctx, id, 1, "solution.py")
+	if err != nil {
+		return err
+	}
+	if _, err = client.WriteFile(ctx, id, 1, "solution.py", "# private workspace test\n", file.Revision); err != nil {
+		return err
+	}
+	if _, err = client.WriteFile(ctx, id, 1, "solution.py", "stale", file.Revision); !errors.Is(err, runner.ErrFileConflict) {
+		return errors.New("private workspace accepted stale revision")
+	}
+	return nil
+}
+
+func checkPrivateTerminal(ctx context.Context, runtime *runner.Docker, id string) error {
+	dir, err := os.MkdirTemp(fmt.Sprintf("/run/user/%d", os.Geteuid()), "bodha-ws-test-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "terminal.sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	handler := runner.PrivateTerminalHandler(func(ctx context.Context, id string, generation int) (runner.TerminalStream, error) {
+		return runtime.OpenTerminal(ctx, id, generation)
+	})
+	done := make(chan struct{})
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		handler.ServeHTTP(w, r)
+	}), ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = server.Serve(listener) }()
+	defer server.Close()
+	dialer := websocket.Dialer{NetDialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", path)
+	}}
+	conn, _, err := dialer.DialContext(ctx, "ws://runner/?sessionId="+id+"&generation=1", nil)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	var message map[string]string
+	if err = conn.ReadJSON(&message); err != nil || message["state"] != "ready" {
+		return errors.New("terminal readiness missing")
+	}
+	if err = conn.WriteJSON(map[string]any{"type": "resize", "rows": 30, "cols": 100}); err != nil {
+		return err
+	}
+	if err = conn.WriteJSON(map[string]string{"type": "input", "data": "printf 'BODHA_%s\\n' PRIVATE_WS_OK\n"}); err != nil {
+		return err
+	}
+	var output strings.Builder
+	for output.Len() < 64<<10 {
+		message = nil
+		if err = conn.ReadJSON(&message); err != nil {
+			return err
+		}
+		if message["type"] == "output" {
+			output.WriteString(message["data"])
+			if strings.Contains(output.String(), "BODHA_PRIVATE_WS_OK") {
+				_ = conn.Close()
+				select {
+				case <-done:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+		}
+	}
+	return errors.New("terminal output limit exceeded")
 }
 
 func waitMarker(reader *bufio.Reader, marker string) error {

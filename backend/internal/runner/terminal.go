@@ -24,6 +24,9 @@ type Terminal struct {
 	closeErr   error
 }
 
+func (t *Terminal) Read(p []byte) (int, error)  { return t.File.Read(p) }
+func (t *Terminal) Write(p []byte) (int, error) { return t.File.Write(p) }
+
 // AcquireRunnerLock prevents independent runner processes from opening
 // competing terminals for the same lab.
 func (d *Docker) AcquireRunnerLock(ctx context.Context) (func(), error) {

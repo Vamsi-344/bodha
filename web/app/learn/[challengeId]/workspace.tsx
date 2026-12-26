@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
+import LabPanel from "./lab-panel";
 
 type Lesson = { id: string; title: string; lesson: string };
 type Path = { id: string; goal: string; items: Lesson[] };
@@ -136,17 +137,7 @@ export default function Workspace({
               )}
             </div>
           </article>
-          <aside className="workspace-lab" aria-label="Lab availability">
-            <p className="workspace-label">PRACTICE</p>
-            <h2>Lab unavailable</h2>
-            <p>
-              The secure lab runner is being prepared. This lesson is available
-              to read now; no code is executed on this page.
-            </p>
-            <div className="workspace-status">
-              <span aria-hidden="true" /> Runner offline
-            </div>
-          </aside>
+          <LabPanel key={`${pathId}:${challengeId}`} pathId={pathId} challengeId={challengeId} />
         </main>
       )}
     </div>

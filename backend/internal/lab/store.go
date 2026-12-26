@@ -42,7 +42,7 @@ type Session struct {
 }
 
 func validate(owner, key string, in CreateInput) error {
-	if !uuid.MatchString(owner) || !uuid.MatchString(key) || !uuid.MatchString(in.PathID) || in.ChallengeVersion != 1 || (in.ChallengeID != "dsa-binary-search" && in.ChallengeID != "dsa-boundary-search") {
+	if !uuid.MatchString(owner) || !uuid.MatchString(key) || !uuid.MatchString(in.PathID) || in.ChallengeVersion != 1 || in.ChallengeID != "dsa-binary-search" {
 		return ErrInvalid
 	}
 	return nil
@@ -142,6 +142,39 @@ func (s Store) RequestReset(ctx context.Context, owner, id string) error {
 		return err
 	}
 	if _, err = tx.Exec(ctx, `INSERT INTO lab_jobs(lab_session_id,generation,action) VALUES($1,$2,'RESET')`, id, generation); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// RequestStop reserves durable cleanup without requiring a live runner.
+func (s Store) RequestStop(ctx context.Context, owner, id string) error {
+	if !uuid.MatchString(owner) || !uuid.MatchString(id) {
+		return ErrNotFound
+	}
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var state string
+	var generation int
+	err = tx.QueryRow(ctx, `SELECT state,generation FROM lab_sessions WHERE id=$1 AND user_id=$2 FOR UPDATE`, id, owner).Scan(&state, &generation)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if state == "STOPPED" || state == "EXPIRED" || state == "STOPPING" {
+		return tx.Commit(ctx)
+	}
+	if _, err = tx.Exec(ctx, `UPDATE lab_sessions SET state='STOPPING',error_code=NULL,updated_at=clock_timestamp() WHERE id=$1`, id); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO lab_jobs(lab_session_id,generation,action) VALUES($1,$2,'STOP')
+	 ON CONFLICT (lab_session_id,generation,action) DO UPDATE SET state='PENDING',run_after=now(),lease_token=NULL,lease_until=NULL
+	 WHERE lab_jobs.state IN ('DONE','CANCELED')`, id, generation); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -321,7 +354,7 @@ func (s Store) FinishLease(ctx context.Context, job Job) error {
 		return err
 	}
 	result, err := tx.Exec(ctx, `UPDATE lab_sessions SET state=CASE WHEN $1='STOP' THEN
-	 CASE WHEN expires_at<=clock_timestamp() THEN 'EXPIRED' ELSE 'STOPPED' END ELSE 'READY' END,
+	 CASE WHEN expires_at<=clock_timestamp() THEN 'EXPIRED' WHEN error_code='RUNTIME_MISSING' THEN 'FAILED' ELSE 'STOPPED' END ELSE 'READY' END,
 	 updated_at=clock_timestamp() WHERE id=$2 AND generation=$3 AND state=$4
 	 AND ($1='STOP' OR expires_at>clock_timestamp())`, job.Action, job.SessionID, job.Generation, state)
 	if err != nil {
