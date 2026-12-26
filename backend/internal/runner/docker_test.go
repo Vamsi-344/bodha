@@ -85,3 +85,23 @@ func TestReaperOnlyRemovesExpiredManagedResources(t *testing.T) {
 		t.Fatal("invalid label accepted")
 	}
 }
+
+func TestReaperContinuesPastInvalidLabels(t *testing.T) {
+	id := "123e4567-e89b-12d3-a456-426614174000"
+	resource := "bodha-" + id + "-1"
+	removed := false
+	d := &Docker{run: func(_ context.Context, args ...string) ([]byte, error) {
+		switch {
+		case args[0] == "rm":
+			removed = true
+			return nil, nil
+		case strings.Contains(strings.Join(args, " "), "bodha.expires"):
+			return []byte("bad-label\n" + resource + " " + id + " 1 99\n"), nil
+		default:
+			return []byte(resource + "\n"), nil
+		}
+	}}
+	if err := d.ReapExpired(context.Background(), time.Unix(100, 0)); err == nil || !removed {
+		t.Fatalf("expected invalid-label error and removal of valid expired lab: %v, removed=%v", err, removed)
+	}
+}

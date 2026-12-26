@@ -1,6 +1,6 @@
 # Testing the experimental runner
 
-The runner is not enabled for learners. Its Unix-socket service returns 503 for readiness and provisioning. The remaining blockers include an independent expiry watchdog, durable job reconciliation, terminal ownership across runner instances, authenticated WebSocket transport and browser security tests. Do not connect it to a public service or use a machine with sensitive data.
+The runner is not enabled for learners. Its Unix-socket service returns 503 for readiness and provisioning. The remaining blockers include enforcing watchdog availability and the database deadline, durable job reconciliation, terminal ownership across runner instances, authenticated WebSocket transport and browser security tests. Do not connect it to a public service or use a machine with sensitive data.
 
 Use only an authorized, disposable Linux VM. The recorded test used Ubuntu 24.04, a dedicated non-sudo user with no access to the rootful Docker socket, rootless Docker, cgroup v2 with the `cpu`, `memory` and `pids` controllers delegated, and sufficient disk and memory. See the [Docker rootless documentation](https://docs.docker.com/engine/security/rootless/) for setup and verify those conditions on the actual host; merely installing Docker does not prove that limits are enforced.
 
@@ -18,3 +18,9 @@ BODHA_SANDBOX_TEST=1 /path/to/bodha-sandboxcheck
 ```
 
 The command creates and destroys labelled test containers. It runs a security canary, tests terminal restrictions on the workspace, concurrent revision conflicts, the workspace file and PTY, reset, and a simulated future expiry for its own session only. A simulated expiry does not prove that an independent watchdog works or that a 30-minute deadline is enforced while the runner is down. A failed cleanup must be investigated on the disposable host. The terminal uses a different unprivileged UID from the workspace owner: edit `solution.py` through the editor; the terminal can read and run it and write to `/tmp`. Browser integration remains disabled.
+
+## Independent expiry sweeps
+
+The experimental reaper runs separately from the runner. On a dedicated, authorized host with a configured and lingering rootless runner account, build `cd backend && go build -o bodha-labreaper ./cmd/labreaper`. Install that binary as the runner user at `~/.local/bin/bodha-labreaper`, and copy `infra/systemd/bodha-labreaper.service` and `infra/systemd/bodha-labreaper.timer` to `~/.config/systemd/user/`. Run `systemctl --user daemon-reload` followed by `systemctl --user enable --now bodha-labreaper.timer`. Check `systemctl --user status bodha-labreaper.timer` and the service journal; alert on failed sweeps. Never run the reaper with a privileged Docker account.
+
+The timer starts a sweep after activation and again after each sweep finishes. It can remove correctly labelled expired containers even when the runner process is down, and reports malformed labels without skipping other containers. This is not a hard real-time guarantee: scheduling, host suspension, runtime failure or clock changes can delay cleanup. The runner does not yet verify timer health before accepting work, and the runtime expiry label is not yet tied to the database deadline. Keep admission disabled until these conditions and recovery are enforced and tested.

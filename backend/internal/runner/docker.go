@@ -210,36 +210,42 @@ func (d *Docker) reapExpired(ctx context.Context, now time.Time, sessionID strin
 	if err != nil {
 		return err
 	}
+	var failures error
 	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
 		if line == "" {
 			continue
 		}
 		fields := strings.Fields(line)
 		if len(fields) != 4 {
-			return errors.New("invalid managed resource labels")
+			failures = errors.Join(failures, errors.New("invalid managed resource labels"))
+			continue
 		}
 		generation, err := strconv.Atoi(fields[2])
 		if err != nil {
-			return errors.New("invalid managed resource generation")
+			failures = errors.Join(failures, errors.New("invalid managed resource generation"))
+			continue
 		}
 		if sessionID != "" && (fields[1] != sessionID || generation != sessionGeneration) {
-			return errors.New("unexpected managed resource")
+			failures = errors.Join(failures, errors.New("unexpected managed resource"))
+			continue
 		}
 		expires, err := strconv.ParseInt(fields[3], 10, 64)
 		if err != nil || expires <= 0 {
-			return errors.New("invalid managed resource expiry")
+			failures = errors.Join(failures, errors.New("invalid managed resource expiry"))
+			continue
 		}
 		want, err := name(fields[1], generation)
 		if err != nil || fields[0] != want {
-			return errors.New("invalid managed resource identity")
+			failures = errors.Join(failures, errors.New("invalid managed resource identity"))
+			continue
 		}
 		if now.Unix() >= expires {
 			if err = d.Destroy(ctx, fields[1], generation); err != nil {
-				return err
+				failures = errors.Join(failures, err)
 			}
 		}
 	}
-	return nil
+	return failures
 }
 
 // Destroy removes only the exact managed resource for this session generation.

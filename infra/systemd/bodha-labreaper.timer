@@ -1,0 +1,11 @@
+[Unit]
+Description=Schedule Bodha lab expiry sweeps
+
+[Timer]
+OnActiveSec=1s
+OnUnitInactiveSec=10s
+AccuracySec=1s
+Unit=bodha-labreaper.service
+
+[Install]
+WantedBy=timers.target

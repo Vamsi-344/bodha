@@ -1,0 +1,8 @@
+[Unit]
+Description=Bodha lab expiry sweep
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/bodha-labreaper
+TimeoutStartSec=25s
