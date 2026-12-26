@@ -147,22 +147,29 @@ func (d *Docker) Check(ctx context.Context) error {
 	return nil
 }
 
-const starter = `from pathlib import Path
+const starter = `import os,time
+from pathlib import Path
 Path('/workspace/solution.py').write_text('def binary_search(values, target):\n    # Return the index of target, or -1 if it is absent.\n    pass\n')
-import time
-time.sleep(1800)`
+time.sleep(max(0, min(1800, int(os.environ['BODHA_DEADLINE'])-time.time())))`
 
-// Provision accepts only a server-generated session identity and the fixed image.
-func (d *Docker) Provision(ctx context.Context, id string, generation int) error {
+// Provision uses the authoritative session deadline, never a fresh runtime TTL.
+func (d *Docker) Provision(ctx context.Context, id string, generation int, expiresAt time.Time) error {
 	n, err := name(id, generation)
 	if err != nil {
 		return err
 	}
+	now := time.Now()
+	if expiresAt.Unix() <= now.Unix() || expiresAt.After(now.Add(30*time.Minute)) {
+		return errors.New("invalid sandbox deadline")
+	}
 	if err = d.Check(ctx); err != nil {
 		return err
 	}
-	expires := strconv.FormatInt(time.Now().Add(30*time.Minute).Unix(), 10)
-	args := append([]string{"run", "-d", "--name", n, "--label", "bodha.managed=1", "--label", "bodha.session=" + id, "--label", "bodha.generation=" + strconv.Itoa(generation), "--label", "bodha.expires=" + expires}, sandboxArgs()...)
+	if expiresAt.Unix() <= time.Now().Unix() {
+		return errors.New("sandbox deadline elapsed")
+	}
+	expires := strconv.FormatInt(expiresAt.Unix(), 10)
+	args := append([]string{"run", "-d", "--name", n, "--label", "bodha.managed=1", "--label", "bodha.session=" + id, "--label", "bodha.generation=" + strconv.Itoa(generation), "--label", "bodha.expires=" + expires, "--env", "BODHA_DEADLINE=" + expires}, sandboxArgs()...)
 	args = append(args, Image, "python", "-c", starter)
 	if _, err = d.run(ctx, args...); err != nil {
 		return err
@@ -171,7 +178,13 @@ func (d *Docker) Provision(ctx context.Context, id string, generation int) error
 	defer deadline.Stop()
 	for {
 		if _, err = d.run(ctx, "exec", n, "python", "-I", "-S", "-c", "from pathlib import Path; assert Path('/workspace/solution.py').is_file()"); err == nil {
-			return nil
+			if expiresAt.Unix() > time.Now().Unix() {
+				return nil
+			}
+			err = errors.New("sandbox deadline elapsed")
+			cleanup, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			return errors.Join(err, d.Destroy(cleanup, id, generation))
 		}
 		select {
 		case <-ctx.Done():

@@ -83,4 +83,10 @@ Complete Day 1: implement strict YAML manifests and persistence, PostgreSQL migr
 - Added a separate `labreaper` command and systemd user timer. Reaping reports malformed labels or individual cleanup errors while continuing to inspect other managed resources.
 - On an authorized disposable iximiuz VM, a real elapsed-deadline test passed with the main runner stopped: the scheduled reaper removed the expired labelled container, left a non-expired container intact, and continued past a malformed label. The test cleaned up its own containers. Go race tests and vet passed.
 - This is a prototype watchdog, not a readiness gate: its availability is not checked before provisioning, its timer can run late, and container labels are not yet tied to the database expiry. Idle expiry, durable job reconciliation and browser integration remain unfinished. Admission stays disabled.
+
+### Day 2 continuation — sandbox deadline
+
+- The sandbox adapter now requires an explicit deadline, rejects expired or overlong deadlines, and puts that deadline in both its expiry label and its non-root main process. It checks that the deadline has not elapsed during provisioning. The database worker still needs to supply the session's actual deadline.
+- An authorized iximiuz test verified that a real sandbox received the requested deadline and its main process exited after it, without a running reaper. The direct runner security, file, PTY, reset and scoped cleanup checks also passed. This does not establish hard real-time behavior under host suspension, scheduling delays or clock changes.
+- Admission remains disabled: watchdog health enforcement, idle expiry, durable job reconciliation, cross-instance terminal ownership, authenticated browser transport and the browser lifecycle remain to be implemented and tested.
 - The in-process expiry scan does not replace the missing independent host watchdog and durable reconciler. The private runner's readiness and provision routes continue to return 503. One-use ticket persistence is implemented and tested, but no authenticated WebSocket bridge is enabled.

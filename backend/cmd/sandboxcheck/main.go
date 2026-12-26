@@ -50,8 +50,11 @@ func run() (result error) {
 		if e := r.Destroy(cleanup, id, 2); e != nil {
 			result = errors.Join(result, fmt.Errorf("reset cleanup failed: %w", e))
 		}
+		if e := r.Destroy(cleanup, id, 3); e != nil {
+			result = errors.Join(result, fmt.Errorf("deadline cleanup failed: %w", e))
+		}
 	}()
-	if err = r.Provision(ctx, id, 1); err != nil {
+	if err = r.Provision(ctx, id, 1, time.Now().Add(29*time.Minute)); err != nil {
 		return fmt.Errorf("sandbox provisioning failed: %w", err)
 	}
 	fmt.Println("rootless security canary and provision: passed")
@@ -241,7 +244,7 @@ assert count == 1, 'unexpected number of terminal shells: '+str(count)`)
 	if err = r.Destroy(ctx, id, 1); err != nil {
 		return fmt.Errorf("cleanup failed: %w", err)
 	}
-	if err = r.Provision(ctx, id, 2); err != nil {
+	if err = r.Provision(ctx, id, 2, time.Now().Add(29*time.Minute)); err != nil {
 		return fmt.Errorf("reset provision failed: %w", err)
 	}
 	name = "bodha-" + id + "-2"
@@ -265,6 +268,31 @@ print('reset restored starter: passed')`)
 		return errors.New("expired sandbox still exists or cannot be inspected")
 	}
 	fmt.Println("simulated expiry cleanup: passed")
+	expiresAt := time.Now().Add(25 * time.Second)
+	if err = r.Provision(ctx, id, 3, expiresAt); err != nil {
+		return fmt.Errorf("deadline provision failed: %w", err)
+	}
+	name = "bodha-" + id + "-3"
+	inspect := func(format string) (string, error) {
+		command := exec.CommandContext(ctx, "/usr/bin/docker", "inspect", "--format", format, name)
+		command.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME"), "XDG_RUNTIME_DIR=" + fmt.Sprintf("/run/user/%d", os.Geteuid()), "DOCKER_HOST=unix://" + socket}
+		output, e := command.Output()
+		return strings.TrimSpace(string(output)), e
+	}
+	label, err := inspect(`{{ index .Config.Labels "bodha.expires" }}`)
+	if err != nil || label != fmt.Sprint(expiresAt.Unix()) {
+		return errors.New("sandbox expiry label differs from session deadline")
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(time.Until(time.Unix(expiresAt.Unix(), 0).Add(3 * time.Second))):
+	}
+	running, err := inspect("{{.State.Running}}")
+	if err != nil || running != "false" {
+		return errors.New("sandbox still running after deadline without a reaper")
+	}
+	fmt.Println("authoritative deadline and independent container exit: passed")
 	fmt.Println("destroy: passed")
 	return nil
 }

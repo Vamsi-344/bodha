@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -21,7 +22,8 @@ func TestFixedSandboxAndManagedCleanup(t *testing.T) {
 		return []byte("ok"), nil
 	}}
 	id := "123e4567-e89b-12d3-a456-426614174000"
-	if err := d.Provision(context.Background(), id, 1); err != nil {
+	expiresAt := time.Now().Add(29 * time.Minute)
+	if err := d.Provision(context.Background(), id, 1, expiresAt); err != nil {
 		t.Fatal(err)
 	}
 	joined := strings.Join(calls[2], " ")
@@ -30,14 +32,23 @@ func TestFixedSandboxAndManagedCleanup(t *testing.T) {
 			t.Fatalf("missing %s", required)
 		}
 	}
+	deadline := strconv.FormatInt(expiresAt.Unix(), 10)
+	if !strings.Contains(joined, "bodha.expires="+deadline) || !strings.Contains(joined, "BODHA_DEADLINE="+deadline) {
+		t.Fatal("sandbox did not receive the authoritative deadline")
+	}
 	if err := d.Destroy(context.Background(), id, 1); err != nil {
 		t.Fatal(err)
 	}
 	if len(calls) != 6 || calls[5][0] != "rm" {
 		t.Fatal("managed container was not removed")
 	}
-	if err := d.Provision(context.Background(), "../../escape", 1); err == nil {
+	if err := d.Provision(context.Background(), "../../escape", 1, time.Now().Add(time.Minute)); err == nil {
 		t.Fatal("invalid id accepted")
+	}
+	for _, deadline := range []time.Time{time.Now().Add(-time.Minute), time.Now().Add(31 * time.Minute)} {
+		if err := d.Provision(context.Background(), id, 1, deadline); err == nil {
+			t.Fatal("invalid deadline accepted")
+		}
 	}
 }
 func TestCheckRejectsUnsafeEngine(t *testing.T) {
