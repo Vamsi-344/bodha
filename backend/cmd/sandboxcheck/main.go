@@ -70,7 +70,42 @@ func run() (result error) {
 	if _, err = r.ReadFile(ctx, id, 1, "../solution.py"); !errors.Is(err, runner.ErrFileUnavailable) {
 		return errors.New("path traversal was accepted")
 	}
-	cmd := exec.CommandContext(ctx, "/usr/bin/docker", "exec", name, "python", "-c", `import os
+	cmd := exec.CommandContext(ctx, "/usr/bin/docker", "exec", "--user=10001:10001", name, "python", "-I", "-S", "-c", `import os
+from pathlib import Path
+p=Path('/workspace/solution.py')
+assert 'return -1' in p.read_text()
+for operation in (lambda: p.write_text('overwrite'), lambda: p.unlink(), lambda: os.chmod(p,0o666), lambda: os.setuid(10002)):
+ try: operation()
+ except (PermissionError, OSError): continue
+ raise AssertionError('terminal crossed workspace ownership boundary')
+Path('/tmp/bodha-terminal-test').write_text('ok')`)
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME"), "XDG_RUNTIME_DIR=" + fmt.Sprintf("/run/user/%d", os.Geteuid()), "DOCKER_HOST=unix://" + socket}
+	cmd.Stderr = os.Stderr
+	if err = cmd.Run(); err != nil {
+		return fmt.Errorf("terminal workspace isolation failed: %w", err)
+	}
+	fmt.Println("terminal workspace isolation: passed")
+	current, err := r.ReadFile(ctx, id, 1, "solution.py")
+	if err != nil {
+		return err
+	}
+	other, err := runner.New(socket, os.Getenv("HOME"))
+	if err != nil {
+		return err
+	}
+	results := make(chan error, 2)
+	for i, instance := range []*runner.Docker{r, other} {
+		go func(i int, instance *runner.Docker) {
+			_, writeErr := instance.WriteFile(ctx, id, 1, "solution.py", fmt.Sprintf("# writer %d\n", i), current.Revision)
+			results <- writeErr
+		}(i, instance)
+	}
+	firstWrite, secondWrite := <-results, <-results
+	if !((firstWrite == nil && errors.Is(secondWrite, runner.ErrFileConflict)) || (secondWrite == nil && errors.Is(firstWrite, runner.ErrFileConflict))) {
+		return fmt.Errorf("concurrent editor revisions not serialized: %v, %v", firstWrite, secondWrite)
+	}
+	fmt.Println("cross-instance editor conflict: passed")
+	cmd = exec.CommandContext(ctx, "/usr/bin/docker", "exec", name, "python", "-c", `import os
 os.rename('/workspace/solution.py','/workspace/backup.py')
 os.symlink('/etc/passwd','/workspace/solution.py')`)
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME"), "XDG_RUNTIME_DIR=" + fmt.Sprintf("/run/user/%d", os.Geteuid()), "DOCKER_HOST=unix://" + socket}
@@ -154,7 +189,14 @@ for i in range(1000):
 	if _, err = io.WriteString(first.File, "printf 'BODHA_%s\\n' FIRST_READY\n"); err != nil {
 		return err
 	}
-	if err = waitMarker(bufio.NewReader(io.LimitReader(first.File, 64<<10)), "BODHA_FIRST_READY"); err != nil {
+	firstReader := bufio.NewReader(io.LimitReader(first.File, 64<<10))
+	if err = waitMarker(firstReader, "BODHA_FIRST_READY"); err != nil {
+		return err
+	}
+	if _, err = io.WriteString(first.File, "exec env -i /bin/sh\nprintf 'BODHA_%s\\n' EMPTY_ENV_READY\n"); err != nil {
+		return err
+	}
+	if err = waitMarker(firstReader, "BODHA_EMPTY_ENV_READY"); err != nil {
 		return err
 	}
 	terminal, err = r.OpenTerminal(ctx, id, 1)

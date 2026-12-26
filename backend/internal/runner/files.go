@@ -10,6 +10,8 @@ import (
 	"os/exec"
 	"regexp"
 	"strconv"
+	"syscall"
+	"time"
 )
 
 var ErrFileConflict = errors.New("workspace revision conflict")
@@ -81,6 +83,11 @@ func (d *Docker) fileCommand(ctx context.Context, id string, generation int, inp
 	if err != nil || !managed {
 		return out, ErrFileUnavailable
 	}
+	unlock, err := lockWorkspace(ctx)
+	if err != nil {
+		return out, ErrFileUnavailable
+	}
+	defer unlock()
 	payload, err := json.Marshal(input)
 	if err != nil {
 		return out, ErrFileUnavailable
@@ -108,10 +115,38 @@ func (d *Docker) fileCommand(ctx context.Context, id string, generation int, inp
 }
 func runtimeDir() string { return "/run/user/" + strconv.Itoa(os.Geteuid()) }
 
-// This helper runs as the non-root learner inside the sandbox. A fixed path, dirfd,
-// O_NOFOLLOW, regular-file checks and atomic replacement prevent path escape.
-// shortcut: terminal writes do not honor the editor lock, so conflicting writes
-// can race the last pre-rename check; keep browser writes disabled until resolved.
+// All runner instances on the host serialize workspace operations through the
+// private runtime directory. The learner never has access to this lock file.
+func lockWorkspace(ctx context.Context) (func(), error) {
+	fd, err := syscall.Open(runtimeDir()+"/bodha-workspace.lock", syscall.O_CREAT|syscall.O_RDWR|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, err
+	}
+	var st syscall.Stat_t
+	if err = syscall.Fstat(fd, &st); err != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG || int(st.Uid) != os.Geteuid() || st.Nlink != 1 || st.Mode&0077 != 0 {
+		_ = syscall.Close(fd)
+		return nil, ErrFileUnavailable
+	}
+	for {
+		err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() { _ = syscall.Flock(fd, syscall.LOCK_UN); _ = syscall.Close(fd) }, nil
+		}
+		if err != syscall.EWOULDBLOCK && err != syscall.EAGAIN {
+			_ = syscall.Close(fd)
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			_ = syscall.Close(fd)
+			return nil, ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+// The helper runs as the workspace owner, distinct from the terminal user.
+// A host-side lock serializes helper operations across runner instances.
 const workspaceHelper = `import hashlib,json,os,secrets,stat,sys
 def fail(reason):
  print(json.dumps({'error':reason}));sys.exit(0)
@@ -135,8 +170,9 @@ try:
  content=req.get('content','').encode('utf-8')
  if len(content)>65536: fail('invalid')
  temp='.bodha-'+secrets.token_hex(16)
- tmp=os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=d)
+ tmp=os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o644,dir_fd=d)
  try:
+  os.fchmod(tmp,0o644)
   with os.fdopen(tmp,'wb') as f: f.write(content);f.flush();os.fsync(f.fileno())
   cur=os.stat('solution.py',dir_fd=d,follow_symlinks=False)
   if not stat.S_ISREG(cur.st_mode) or cur.st_nlink!=1 or (cur.st_ino,cur.st_size,cur.st_mtime_ns,cur.st_ctime_ns)!=(after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns): fail('conflict')

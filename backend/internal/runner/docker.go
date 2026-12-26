@@ -91,7 +91,7 @@ func (d *Docker) managedRunning(ctx context.Context, id string, generation int) 
 	return false, nil
 }
 func sandboxArgs() []string {
-	return []string{"--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=64", "--cpus=0.5", "--memory=384m", "--memory-swap=384m", "--user=10001:10001", "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=32m", "--tmpfs=/workspace:rw,nosuid,nodev,noexec,size=128m,uid=10001,gid=10001", "--workdir=/workspace", "--pull=never"}
+	return []string{"--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=64", "--cpus=0.5", "--memory=384m", "--memory-swap=384m", "--user=10002:10002", "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=32m", "--tmpfs=/workspace:rw,nosuid,nodev,noexec,size=128m,uid=10002,gid=10002,mode=0755", "--workdir=/workspace", "--pull=never"}
 }
 
 const probe = `import errno,glob,os,socket
