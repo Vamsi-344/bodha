@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,6 +22,55 @@ type Terminal struct {
 	once       sync.Once
 	cleanupErr error
 	closeErr   error
+}
+
+// AcquireRunnerLock prevents independent runner processes from opening
+// competing terminals for the same lab.
+func (d *Docker) AcquireRunnerLock(ctx context.Context) (func(), error) {
+	return lockRuntime(ctx, d.healthDir, "bodha-runner.lock")
+}
+
+// CloseOrphanTerminal stops terminal-user processes in one managed generation.
+func (d *Docker) CloseOrphanTerminal(ctx context.Context, id string, generation int) error {
+	n, err := name(id, generation)
+	if err != nil {
+		return err
+	}
+	managed, err := d.managedRunning(ctx, id, generation)
+	if err != nil {
+		return err
+	}
+	if !managed {
+		return nil
+	}
+	_, err = d.run(ctx, "exec", "--user=10001:10001", n, "python", "-I", "-S", "-c", terminalCleanup)
+	return err
+}
+
+// CloseOrphanTerminals is used at startup, after acquiring the singleton lock.
+func (d *Docker) CloseOrphanTerminals(ctx context.Context) error {
+	raw, err := d.run(ctx, "ps", "--filter", "label=bodha.managed=1", "--format", `{{.Names}} {{.Label "bodha.session"}} {{.Label "bodha.generation"}}`)
+	if err != nil {
+		return err
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) != 3 {
+			return errors.New("invalid managed resource labels")
+		}
+		generation, parseErr := strconv.Atoi(fields[2])
+		want, identityErr := name(fields[1], generation)
+		if parseErr != nil || identityErr != nil || want != fields[0] {
+			return errors.New("invalid managed resource identity")
+		}
+		if err = d.CloseOrphanTerminal(ctx, fields[1], generation); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (d *Docker) OpenTerminal(ctx context.Context, id string, generation int) (*Terminal, error) {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -38,6 +39,10 @@ type Docker struct {
 
 func New(socket, home string) (*Docker, error) {
 	if runtime.GOOS != "linux" || os.Geteuid() == 0 || home == "" {
+		return nil, ErrUnsafe
+	}
+	account, err := user.LookupId(strconv.Itoa(os.Geteuid()))
+	if err != nil || filepath.Clean(home) != filepath.Clean(account.HomeDir) {
 		return nil, ErrUnsafe
 	}
 	expected := fmt.Sprintf("/run/user/%d/docker.sock", os.Geteuid())

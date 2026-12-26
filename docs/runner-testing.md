@@ -27,6 +27,8 @@ The timer starts a sweep after activation and again after each sweep finishes. I
 
 Creation and destruction are serialized across runner instances. Destruction writes and synchronizes a fence in the private `~/.bodha-runner` state directory before removing a generation. The reaper removes fenced containers even if they appear later and have not reached their expiry. An engine request that finishes after a timeout may still create a container until the next sweep; watchdog health and admission controls must be enforced before provisioning is exposed. Fence files accumulate and must not be deleted while stale work may exist.
 
+The runner requires the operating-system account's configured home directory and takes a singleton lock in that account's private runtime directory before serving requests. At startup it stops terminal-user processes in validated managed containers before accepting terminal work. A failed or ambiguous cleanup prevents startup. This recovery can interrupt unsaved terminal work; browser terminal access is still disabled.
+
 When upgrading from the earlier experimental runtime-directory fences, stop every old runner, worker and reaper first. The new runner refuses to start while legacy `/run/user/<uid>/bodha-*.stopped` files exist; preserve and migrate those fences before removing the legacy files. Do not mix old and new runner versions, because their lifecycle locks live in different directories. This is an operator-only migration, not an automated upgrade procedure.
 
 ## Database cleanup worker

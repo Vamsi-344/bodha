@@ -61,6 +61,13 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	lockCtx, lockCancel := context.WithTimeout(context.Background(), time.Second)
+	unlock, err := runtime.AcquireRunnerLock(lockCtx)
+	lockCancel()
+	if err != nil {
+		return errors.New("another runner is active or runner lock is unavailable")
+	}
+	defer unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	err = runtime.Check(ctx)
 	cancel()
@@ -72,6 +79,12 @@ func run() error {
 	reapCancel()
 	if err != nil {
 		return errors.New("runner startup cleanup failed")
+	}
+	orphanCtx, orphanCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	err = runtime.CloseOrphanTerminals(orphanCtx)
+	orphanCancel()
+	if err != nil {
+		return errors.New("runner terminal recovery failed")
 	}
 	listener, err := net.Listen("unix", *socket)
 	if err != nil {

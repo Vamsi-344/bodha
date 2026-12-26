@@ -231,6 +231,53 @@ func TestTerminalRejectsUnmanagedSessionAndInvalidSize(t *testing.T) {
 	}
 }
 
+func TestRunnerSingletonLock(t *testing.T) {
+	dir := t.TempDir()
+	first, second := &Docker{healthDir: dir}, &Docker{healthDir: dir}
+	unlock, err := first.AcquireRunnerLock(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Millisecond)
+	defer cancel()
+	if release, err := second.AcquireRunnerLock(ctx); err == nil {
+		release()
+		t.Fatal("second runner acquired lock")
+	}
+	unlock()
+	release, err := second.AcquireRunnerLock(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+}
+
+func TestStartupTerminalRecoveryChecksIdentity(t *testing.T) {
+	id := "123e4567-e89b-12d3-a456-426614174000"
+	resource := "bodha-" + id + "-1"
+	cleaned := false
+	d := &Docker{run: func(_ context.Context, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case args[0] == "exec":
+			cleaned = true
+			return nil, nil
+		case strings.Contains(joined, `{{.Label "bodha.generation"}}`):
+			return []byte(resource + " " + id + " 1\n"), nil
+		default:
+			return []byte(resource + "\n"), nil
+		}
+	}}
+	if err := d.CloseOrphanTerminals(context.Background()); err != nil || !cleaned {
+		t.Fatalf("managed terminal not cleaned: %v", err)
+	}
+	cleaned = false
+	d.run = func(context.Context, ...string) ([]byte, error) { return []byte("other " + id + " 1\n"), nil }
+	if err := d.CloseOrphanTerminals(context.Background()); err == nil || cleaned {
+		t.Fatal("invalid resource identity accepted")
+	}
+}
+
 func TestReaperOnlyRemovesExpiredManagedResources(t *testing.T) {
 	id := "123e4567-e89b-12d3-a456-426614174000"
 	resource := "bodha-" + id + "-1"

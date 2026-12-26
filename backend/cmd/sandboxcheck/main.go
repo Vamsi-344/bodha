@@ -241,6 +241,32 @@ assert count == 1, 'unexpected number of terminal shells: '+str(count)`)
 		return fmt.Errorf("terminal output failed: %w", err)
 	}
 	fmt.Println("PTY input, output, resize and reconnect: passed")
+	if err = terminal.Close(); err != nil {
+		return fmt.Errorf("terminal close failed: %w", err)
+	}
+	cmd = exec.CommandContext(ctx, "/usr/bin/docker", "exec", "-d", "--user=10001:10001", name, "env", "-i", "sleep", "60")
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME"), "XDG_RUNTIME_DIR=" + fmt.Sprintf("/run/user/%d", os.Geteuid()), "DOCKER_HOST=unix://" + socket}
+	if err = cmd.Run(); err != nil {
+		return fmt.Errorf("orphan terminal setup failed: %w", err)
+	}
+	if err = other.CloseOrphanTerminal(ctx, id, 1); err != nil {
+		return fmt.Errorf("orphan terminal recovery failed: %w", err)
+	}
+	cmd = exec.CommandContext(ctx, "/usr/bin/docker", "exec", name, "python", "-I", "-S", "-c", `import os
+for p in os.listdir('/proc'):
+ if not p.isdigit(): continue
+ try:
+  s=open('/proc/'+p+'/status').read().splitlines()
+  u=next(x for x in s if x.startswith('Uid:')).split()[1]
+  state=next(x for x in s if x.startswith('State:')).split()[1]
+  assert u!='10001' or state=='Z', 'orphan terminal process remains'
+ except (OSError,StopIteration): pass`)
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME"), "XDG_RUNTIME_DIR=" + fmt.Sprintf("/run/user/%d", os.Geteuid()), "DOCKER_HOST=unix://" + socket}
+	cmd.Stderr = os.Stderr
+	if err = cmd.Run(); err != nil {
+		return fmt.Errorf("orphan terminal still running: %w", err)
+	}
+	fmt.Println("orphan terminal recovery: passed")
 	if err = r.Destroy(ctx, id, 1); err != nil {
 		return fmt.Errorf("cleanup failed: %w", err)
 	}

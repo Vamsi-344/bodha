@@ -135,4 +135,10 @@ Complete Day 1: implement strict YAML manifests and persistence, PostgreSQL migr
 
 - The private runner exposes a validated status check, and the worker periodically marks a READY generation FAILED when the runner confirms it is missing or fenced. Engine/status errors do not change the database, and an update is conditional on the generation still matching. PostgreSQL tests cover missing, live, unavailable and stale-generation status; terminal tickets are denied after failure.
 - Reconciliation is periodic, leaving a window in which a removed lab can still be marked READY. Connection-time checks, authenticated transport, real provisioning and browser lifecycle testing remain incomplete; browser admission stays disabled.
+
+### Day 2 continuation — terminal ownership recovery
+
+- The runner now requires the operating-system account's configured home and takes a per-user singleton lock, failing startup if another runner holds it. After obtaining the lock, it stops orphaned terminal-user processes in identity-validated managed containers before serving requests. Cleanup failures fail startup closed.
+- On authorized iximiuz VMs, the scoped direct test removed an orphaned terminal-user process. A separate real runner startup test removed an orphan process and rejected a second runner and an alternate home directory. The existing PTY, file, reset and deadline checks also passed. These were runner tests, not browser terminal tests.
+- Authenticated WebSocket transport, editor integration, enabled provisioning and the full browser lifecycle remain unfinished. Browser admission remains disabled.
 - The in-process expiry scan does not replace the missing independent host watchdog and durable reconciler. The private runner's readiness and provision routes continue to return 503. One-use ticket persistence is implemented and tested, but no authenticated WebSocket bridge is enabled.
