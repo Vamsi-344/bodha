@@ -248,6 +248,25 @@ assert count == 1, 'unexpected number of terminal shells: '+str(count)`)
 		return fmt.Errorf("stopped generation was not fenced across runner instances: %w", err)
 	}
 	fmt.Println("stopped generation fence across runner instances: passed")
+	cmd = exec.CommandContext(ctx, "/usr/bin/docker", "run", "-d", "--name", name,
+		"--label", "bodha.managed=1", "--label", "bodha.session="+id, "--label", "bodha.generation=1",
+		"--label", fmt.Sprintf("bodha.expires=%d", time.Now().Add(time.Minute).Unix()),
+		"--network=none", "--read-only", "--user=10001:10001", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+		"--pids-limit=16", "--memory=64m", "--pull=never", runner.Image, "sleep", "60")
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME"), "XDG_RUNTIME_DIR=" + fmt.Sprintf("/run/user/%d", os.Geteuid()), "DOCKER_HOST=unix://" + socket}
+	if err = cmd.Run(); err != nil {
+		return fmt.Errorf("late container simulation failed: %w", err)
+	}
+	if err = r.ReapExpiredSession(ctx, id, 1, time.Now()); err != nil {
+		return fmt.Errorf("late fenced container reconciliation failed: %w", err)
+	}
+	cmd = exec.CommandContext(ctx, "/usr/bin/docker", "ps", "-a", "--filter", "name=^/"+name+"$", "--format", "{{.Names}}")
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME"), "XDG_RUNTIME_DIR=" + fmt.Sprintf("/run/user/%d", os.Geteuid()), "DOCKER_HOST=unix://" + socket}
+	late, err := cmd.Output()
+	if err != nil || strings.TrimSpace(string(late)) != "" {
+		return errors.New("late fenced container still exists")
+	}
+	fmt.Println("late fenced container reconciliation: passed")
 	if err = r.Provision(ctx, id, 2, time.Now().Add(29*time.Minute)); err != nil {
 		return fmt.Errorf("reset provision failed: %w", err)
 	}

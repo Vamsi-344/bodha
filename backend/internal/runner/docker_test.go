@@ -3,6 +3,8 @@ package runner
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,6 +52,50 @@ func TestFixedSandboxAndManagedCleanup(t *testing.T) {
 		if err := d.Provision(context.Background(), id, 1, deadline); err == nil {
 			t.Fatal("invalid deadline accepted")
 		}
+	}
+}
+
+func TestStateDirRejectsSymlink(t *testing.T) {
+	home, err := os.MkdirTemp("", "bodha-home-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(home)
+	home, err = filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Symlink(home, filepath.Join(home, ".bodha-runner")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = stateDir(home); err == nil {
+		t.Fatal("symlinked state directory accepted")
+	}
+}
+
+func TestReaperRemovesLateFencedContainer(t *testing.T) {
+	id := "123e4567-e89b-12d3-a456-426614174000"
+	resource := "bodha-" + id + "-1"
+	running := false
+	d := &Docker{fenceDir: t.TempDir(), run: func(_ context.Context, args ...string) ([]byte, error) {
+		if args[0] == "rm" {
+			running = false
+			return nil, nil
+		}
+		if args[0] == "ps" && running {
+			if strings.Contains(strings.Join(args, " "), "bodha.expires") {
+				return []byte(resource + " " + id + " 1 9999999999\n"), nil
+			}
+			return []byte(resource + "\n"), nil
+		}
+		return nil, nil
+	}}
+	if err := d.Destroy(context.Background(), id, 1); err != nil {
+		t.Fatal(err)
+	}
+	running = true // Simulate the engine materializing a timed-out create later.
+	if err := d.ReapExpired(context.Background(), time.Now()); err != nil || running {
+		t.Fatalf("late fenced container was not removed: %v", err)
 	}
 }
 

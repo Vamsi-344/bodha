@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -61,13 +62,61 @@ func New(socket, home string) (*Docker, error) {
 	if syscall.Access("/var/run/docker.sock", 2) == nil {
 		return nil, ErrUnsafe
 	}
-	r := &Docker{socket: socket, home: home, fenceDir: fmt.Sprintf("/run/user/%d", os.Geteuid())}
+	legacy, err := filepath.Glob(fmt.Sprintf("/run/user/%d/bodha-*.stopped", os.Geteuid()))
+	if err != nil || len(legacy) != 0 {
+		return nil, errors.New("legacy runtime fences require offline migration")
+	}
+	fenceDir, err := stateDir(home)
+	if err != nil {
+		return nil, ErrUnsafe
+	}
+	r := &Docker{socket: socket, home: home, fenceDir: fenceDir}
 	r.run = func(ctx context.Context, args ...string) ([]byte, error) {
 		cmd := exec.CommandContext(ctx, "/usr/bin/docker", args...)
 		cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "XDG_RUNTIME_DIR=" + fmt.Sprintf("/run/user/%d", os.Geteuid()), "DOCKER_HOST=unix://" + socket}
 		return cmd.Output()
 	}
 	return r, nil
+}
+
+// stateDir must be private, owned by the runner, and not reached via symlinks.
+func stateDir(home string) (string, error) {
+	if !filepath.IsAbs(home) {
+		return "", ErrUnsafe
+	}
+	resolved, err := filepath.EvalSymlinks(home)
+	if err != nil || resolved != filepath.Clean(home) {
+		return "", ErrUnsafe
+	}
+	info, err := os.Lstat(home)
+	if err != nil || !info.IsDir() || info.Mode().Perm()&0022 != 0 {
+		return "", ErrUnsafe
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(st.Uid) != os.Geteuid() {
+		return "", ErrUnsafe
+	}
+	dir := filepath.Join(home, ".bodha-runner")
+	if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return "", err
+	}
+	info, err = os.Lstat(dir)
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		return "", ErrUnsafe
+	}
+	st, ok = info.Sys().(*syscall.Stat_t)
+	if !ok || int(st.Uid) != os.Geteuid() {
+		return "", ErrUnsafe
+	}
+	parent, err := os.Open(home)
+	if err != nil {
+		return "", err
+	}
+	defer parent.Close()
+	if err = parent.Sync(); err != nil {
+		return "", err
+	}
+	return dir, nil
 }
 func name(id string, generation int) (string, error) {
 	if !idPattern.MatchString(id) || generation < 1 || generation > 1000000 {
@@ -266,7 +315,12 @@ func (d *Docker) reapExpired(ctx context.Context, now time.Time, sessionID strin
 			failures = errors.Join(failures, errors.New("invalid managed resource identity"))
 			continue
 		}
-		if now.Unix() >= expires {
+		_, fenceErr := os.Lstat(d.fenceDir + "/" + want + ".stopped")
+		if fenceErr != nil && !errors.Is(fenceErr, os.ErrNotExist) {
+			failures = errors.Join(failures, fenceErr)
+			continue
+		}
+		if now.Unix() >= expires || fenceErr == nil {
 			if err = d.Destroy(ctx, fields[1], generation); err != nil {
 				failures = errors.Join(failures, err)
 			}
@@ -293,7 +347,7 @@ func (d *Docker) destroyLocked(ctx context.Context, id string, generation int, n
 	marker := d.fenceDir + "/" + n + ".stopped"
 	file, err := os.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
 	if err == nil {
-		err = file.Close()
+		err = errors.Join(file.Sync(), file.Close())
 	} else if errors.Is(err, os.ErrExist) {
 		info, statErr := os.Lstat(marker)
 		if statErr != nil || !info.Mode().IsRegular() {
@@ -301,6 +355,14 @@ func (d *Docker) destroyLocked(ctx context.Context, id string, generation int, n
 		}
 		err = nil
 	}
+	if err != nil {
+		return err
+	}
+	dir, err := os.Open(d.fenceDir)
+	if err != nil {
+		return err
+	}
+	err = errors.Join(dir.Sync(), dir.Close())
 	if err != nil {
 		return err
 	}
