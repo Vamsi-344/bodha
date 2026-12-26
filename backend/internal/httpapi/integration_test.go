@@ -4,13 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync"
 	"testing"
+	"time"
 
 	"bodha/backend/internal/auth"
 	"bodha/backend/internal/catalog"
+	"bodha/backend/internal/lab"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -47,6 +52,39 @@ func TestIntegration(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	labUp, e := os.ReadFile("../../migrations/003_labs.up.sql")
+	if e != nil {
+		t.Fatal(e)
+	}
+	labDown, e := os.ReadFile("../../migrations/003_labs.down.sql")
+	if e != nil {
+		t.Fatal(e)
+	}
+	ticketUp, e := os.ReadFile("../../migrations/004_terminal_tickets.up.sql")
+	if e != nil {
+		t.Fatal(e)
+	}
+	ticketDown, e := os.ReadFile("../../migrations/004_terminal_tickets.down.sql")
+	if e != nil {
+		t.Fatal(e)
+	}
+	ownerUp, e := os.ReadFile("../../migrations/005_lab_request_ownership.up.sql")
+	if e != nil {
+		t.Fatal(e)
+	}
+	ownerDown, e := os.ReadFile("../../migrations/005_lab_request_ownership.down.sql")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = db.Exec(ctx, string(ownerDown)); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = db.Exec(ctx, string(ticketDown)); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = db.Exec(ctx, string(labDown)); e != nil {
+		t.Fatal(e)
+	}
 	if _, e = db.Exec(ctx, string(catalogDown)); e != nil {
 		t.Fatal(e)
 	}
@@ -59,8 +97,26 @@ func TestIntegration(t *testing.T) {
 	if _, e = db.Exec(ctx, string(catalogUp)); e != nil {
 		t.Fatal(e)
 	}
+	if _, e = db.Exec(ctx, string(labUp)); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = db.Exec(ctx, string(ticketUp)); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = db.Exec(ctx, string(ownerUp)); e != nil {
+		t.Fatal(e)
+	}
 	t.Cleanup(func() {
 		defer db.Close()
+		if _, err := db.Exec(ctx, string(ownerDown)); err != nil {
+			t.Error(err)
+		}
+		if _, err := db.Exec(ctx, string(ticketDown)); err != nil {
+			t.Error(err)
+		}
+		if _, err := db.Exec(ctx, string(labDown)); err != nil {
+			t.Error(err)
+		}
 		if _, err := db.Exec(ctx, string(catalogDown)); err != nil {
 			t.Error(err)
 		}
@@ -135,7 +191,7 @@ func TestIntegration(t *testing.T) {
 		return w.Result().Cookies(), out.CSRF
 	}
 	owner, csrf := register("owner@example.test")
-	other, _ := register("other@example.test")
+	other, otherCSRF := register("other@example.test")
 	body := map[string]any{"domain": "dsa", "goal": "Learn search", "level": "beginner", "minutesPerDay": 30, "language": "en-IN", "diagnosticAnswers": map[string]string{"dsa-1": "sorted", "dsa-2": "empty", "dsa-3": "halve"}}
 	if w := request("POST", "/api/v1/paths", body, owner, "wrong", "http://localhost:3000"); w.Code != 403 {
 		t.Fatalf("csrf: %d", w.Code)
@@ -156,6 +212,156 @@ func TestIntegration(t *testing.T) {
 	}
 	if w = request("GET", "/api/v1/paths/"+path.ID, nil, owner, "", ""); w.Code != 200 {
 		t.Fatalf("owner read: %d %s", w.Code, w.Body)
+	}
+	labBody := map[string]any{"pathId": path.ID, "challengeId": "dsa-binary-search", "challengeVersion": 1}
+	if w = request("POST", "/api/v1/labs", labBody, owner, csrf, "http://localhost:3000"); w.Code != 503 {
+		t.Fatalf("unavailable runner: %d %s", w.Code, w.Body)
+	}
+	if w = request("POST", "/api/v1/labs", labBody, other, csrf, "http://localhost:3000"); w.Code != 403 {
+		t.Fatalf("cross-user csrf: %d", w.Code)
+	}
+	if w = request("POST", "/api/v1/labs", labBody, other, otherCSRF, "http://localhost:3000"); w.Code != 404 {
+		t.Fatalf("cross-user path: %d", w.Code)
+	}
+	var ownerID, otherID string
+	if e = db.QueryRow(ctx, "SELECT id::text FROM users WHERE email=$1", "owner@example.test").Scan(&ownerID); e != nil {
+		t.Fatal(e)
+	}
+	if e = db.QueryRow(ctx, "SELECT id::text FROM users WHERE email=$1", "other@example.test").Scan(&otherID); e != nil {
+		t.Fatal(e)
+	}
+	store := lab.Store{DB: db, MaxActive: 1}
+	input := lab.CreateInput{PathID: path.ID, ChallengeID: "dsa-binary-search", ChallengeVersion: 1}
+	key := "f273eacc-08b1-4a95-ae41-2f8bd52ce2b8"
+	if _, _, err := store.Create(ctx, otherID, key, input); !errors.Is(err, lab.ErrNotFound) {
+		t.Fatalf("cross-user create: %v", err)
+	}
+	session, replay, err := store.Create(ctx, ownerID, key, input)
+	if err != nil || replay || session.State != "QUEUED" {
+		t.Fatalf("create: %#v %v", session, err)
+	}
+	if again, replay, err := store.Create(ctx, ownerID, key, input); err != nil || !replay || again.ID != session.ID {
+		t.Fatalf("replay: %v %v", replay, err)
+	}
+	if _, _, err := store.Create(ctx, ownerID, "c3f72bb4-f2d0-4fc9-b42a-9ce578003bb1", input); !errors.Is(err, lab.ErrCapacity) {
+		t.Fatalf("capacity limit: %v", err)
+	}
+	changedInput := input
+	changedInput.ChallengeID = "dsa-boundary-search"
+	if _, _, err := store.Create(ctx, ownerID, key, changedInput); !errors.Is(err, lab.ErrConflict) {
+		t.Fatalf("idempotency mismatch: %v", err)
+	}
+	if _, err := store.Get(ctx, otherID, session.ID); !errors.Is(err, lab.ErrNotFound) {
+		t.Fatalf("cross-user get: %v", err)
+	}
+	if _, err := db.Exec(ctx, "INSERT INTO lab_requests(user_id,request_key,request_hash,lab_session_id) VALUES($1,$2,$3,$4)", otherID, "f85d3d4e-53c4-43b2-833f-617392731903", make([]byte, 32), session.ID); err == nil {
+		t.Fatal("database accepted a lab request for another owner")
+	}
+	if w = request("GET", "/api/v1/labs/"+session.ID, nil, other, "", ""); w.Code != 404 {
+		t.Fatalf("cross-user lab API: %d", w.Code)
+	}
+	if w = request("GET", "/api/v1/labs/"+session.ID, nil, owner, "", ""); w.Code != 200 {
+		t.Fatalf("owner lab API: %d", w.Code)
+	}
+	type leaseResult struct {
+		job lab.Job
+		err error
+	}
+	leases := make(chan leaseResult, 2)
+	var workers sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		workers.Add(1)
+		go func() { defer workers.Done(); j, e := store.Lease(ctx, time.Minute); leases <- leaseResult{j, e} }()
+	}
+	workers.Wait()
+	close(leases)
+	var job lab.Job
+	leased, empty := 0, 0
+	for result := range leases {
+		if result.err == nil {
+			leased++
+			job = result.job
+		} else if errors.Is(result.err, pgx.ErrNoRows) {
+			empty++
+		} else {
+			t.Fatalf("lease: %v", result.err)
+		}
+	}
+	if leased != 1 || empty != 1 {
+		t.Fatalf("concurrent leases: acquired %d, empty %d", leased, empty)
+	}
+	if _, err = db.Exec(ctx, "UPDATE lab_jobs SET lease_until=now()-interval '1 second' WHERE id=$1", job.ID); err != nil {
+		t.Fatal(err)
+	}
+	reclaimed, err := store.Lease(ctx, time.Minute)
+	if err != nil || reclaimed.ID != job.ID || reclaimed.LeaseToken == job.LeaseToken {
+		t.Fatalf("lease recovery: %#v %v", reclaimed, err)
+	}
+	if err = store.FinishLease(ctx, job); !errors.Is(err, lab.ErrConflict) {
+		t.Fatalf("stale lease: %v", err)
+	}
+	if err = store.FinishLease(ctx, reclaimed); err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	if _, err = store.IssueTicket(ctx, ownerID, session.ID); !errors.Is(err, lab.ErrNotFound) {
+		t.Fatalf("ticket for queued lab: %v", err)
+	}
+	if _, err = db.Exec(ctx, "UPDATE lab_sessions SET state='READY' WHERE id=$1", session.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.IssueTicket(ctx, otherID, session.ID); !errors.Is(err, lab.ErrNotFound) {
+		t.Fatalf("cross-user ticket: %v", err)
+	}
+	ticket, err := store.IssueTicket(ctx, ownerID, session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if used, err := store.ConsumeTicket(ctx, otherID, session.ID, ticket); err != nil || used {
+		t.Fatalf("cross-user ticket use: %v %v", used, err)
+	}
+	uses := make(chan bool, 2)
+	var consumers sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		consumers.Add(1)
+		go func() {
+			defer consumers.Done()
+			used, e := store.ConsumeTicket(ctx, ownerID, session.ID, ticket)
+			if e != nil {
+				t.Errorf("consume ticket: %v", e)
+			}
+			uses <- used
+		}()
+	}
+	consumers.Wait()
+	close(uses)
+	consumed := 0
+	for used := range uses {
+		if used {
+			consumed++
+		}
+	}
+	if consumed != 1 {
+		t.Fatalf("ticket consumed %d times", consumed)
+	}
+	staleTicket, err := store.IssueTicket(ctx, ownerID, session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(ctx, "UPDATE lab_sessions SET generation=generation+1 WHERE id=$1", session.ID); err != nil {
+		t.Fatal(err)
+	}
+	if used, err := store.ConsumeTicket(ctx, ownerID, session.ID, staleTicket); err != nil || used {
+		t.Fatalf("stale generation ticket: %v %v", used, err)
+	}
+	expiredTicket, err := store.IssueTicket(ctx, ownerID, session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(ctx, "UPDATE terminal_tickets SET expires_at=now()-interval '1 second' WHERE token_hash=$1", auth.HashToken(expiredTicket)); err != nil {
+		t.Fatal(err)
+	}
+	if used, err := store.ConsumeTicket(ctx, ownerID, session.ID, expiredTicket); err != nil || used {
+		t.Fatalf("expired ticket: %v %v", used, err)
 	}
 	body["diagnosticAnswers"] = map[string]string{"dsa-1": "sorted", "dsa-2": "long", "dsa-3": "halve"}
 	w = request("POST", "/api/v1/paths", body, owner, csrf, "http://localhost:3000")

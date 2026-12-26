@@ -12,6 +12,7 @@ import (
 
 	"bodha/backend/internal/auth"
 	"bodha/backend/internal/catalog"
+	"bodha/backend/internal/lab"
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -61,7 +62,49 @@ func (s *Server) Router() *gin.Engine {
 	v.GET("/paths", s.listPaths)
 	v.POST("/paths", s.createPath)
 	v.GET("/paths/:id", s.getPath)
+	v.POST("/labs", s.createLab)
+	v.GET("/labs/:id", s.getLab)
 	return r
+}
+
+func (s *Server) createLab(c *gin.Context) {
+	a, _, ok := s.session(c, true)
+	if !ok {
+		return
+	}
+	var in lab.CreateInput
+	if c.ShouldBindJSON(&in) != nil || in.ChallengeVersion != 1 || (in.ChallengeID != "dsa-binary-search" && in.ChallengeID != "dsa-boundary-search") {
+		fail(c, 400, "INVALID_INPUT", "Choose an available Python challenge")
+		return
+	}
+	var owned bool
+	if err := s.DB.QueryRow(c, `SELECT EXISTS(SELECT 1 FROM path_items i JOIN learning_paths p ON p.id=i.path_id WHERE p.user_id=$1 AND p.id::text=$2 AND i.challenge_slug=$3 AND i.challenge_version=$4)`, a.ID, in.PathID, in.ChallengeID, in.ChallengeVersion).Scan(&owned); err != nil {
+		fail(c, 503, "DATABASE_UNAVAILABLE", "Could not check the learning path")
+		return
+	}
+	if !owned {
+		fail(c, 404, "NOT_FOUND", "Challenge not found in your path")
+		return
+	}
+	// No runtime is enabled until a separately isolated runner passes all gates.
+	fail(c, 503, "LAB_UNAVAILABLE", "Secure lab runner is not available yet")
+}
+
+func (s *Server) getLab(c *gin.Context) {
+	a, _, ok := s.session(c, false)
+	if !ok {
+		return
+	}
+	session, err := (lab.Store{DB: s.DB}).Get(c, a.ID, c.Param("id"))
+	if errors.Is(err, lab.ErrNotFound) {
+		fail(c, 404, "NOT_FOUND", "Lab not found")
+		return
+	}
+	if err != nil {
+		fail(c, 503, "DATABASE_UNAVAILABLE", "Could not load lab")
+		return
+	}
+	c.JSON(200, session)
 }
 func fail(c *gin.Context, status int, code, msg string) {
 	c.AbortWithStatusJSON(status, gin.H{"error": gin.H{"code": code, "message": msg}})

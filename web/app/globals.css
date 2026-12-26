@@ -459,3 +459,181 @@ footer {
     flex-wrap: wrap;
   }
 }
+.lesson-link {
+  display: inline-block;
+  color: var(--green);
+  font-size: 14px;
+  font-weight: 600;
+  margin-top: 10px;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+.workspace-shell {
+  min-height: 100vh;
+  background: #f8f8f2;
+}
+.workspace-header {
+  display: flex;
+  align-items: center;
+  gap: 28px;
+  min-height: 72px;
+  padding: 0 4%;
+  border-bottom: 1px solid var(--line);
+}
+.workspace-brand {
+  font: 700 26px var(--serif);
+  color: var(--green);
+  text-decoration: none;
+}
+.workspace-path {
+  color: var(--muted);
+  border-left: 1px solid var(--line);
+  padding-left: 28px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workspace-home {
+  margin-left: auto;
+  color: var(--green);
+  white-space: nowrap;
+  text-decoration: none;
+  font-weight: 600;
+}
+.workspace-layout {
+  display: grid;
+  grid-template-columns: minmax(190px, 250px) minmax(0, 1fr) minmax(
+      220px,
+      280px
+    );
+  max-width: 1500px;
+  margin: auto;
+  min-height: calc(100vh - 72px);
+}
+.workspace-outline {
+  padding: 42px 24px;
+  border-right: 1px solid var(--line);
+}
+.workspace-label {
+  color: #526654;
+  font-size: 11px;
+  letter-spacing: 0.12em;
+  font-weight: 700;
+}
+.workspace-outline ol {
+  list-style: none;
+  padding: 0;
+  margin: 24px 0;
+}
+.workspace-outline a {
+  display: flex;
+  gap: 12px;
+  padding: 12px 10px;
+  text-decoration: none;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.4;
+}
+.workspace-outline a[aria-current="page"] {
+  background: #e7ede2;
+  color: var(--green);
+  font-weight: 700;
+}
+.workspace-outline a span {
+  color: #607b67;
+  font-size: 12px;
+}
+.workspace-lesson {
+  padding: 70px clamp(28px, 6vw, 90px);
+}
+.workspace-counter {
+  color: var(--muted);
+  font-size: 13px;
+}
+.workspace-lesson h1 {
+  font: 400 clamp(38px, 5vw, 62px)/1.08 var(--serif);
+  letter-spacing: -0.03em;
+  margin: 20px 0 32px;
+}
+.lesson-copy {
+  color: #38463a;
+  font-size: 18px;
+  line-height: 1.9;
+  max-width: 65ch;
+}
+.workspace-next {
+  margin-top: 50px;
+}
+.workspace-next .primary {
+  display: inline-block;
+  text-decoration: none;
+}
+.workspace-lab {
+  padding: 42px 28px;
+  border-left: 1px solid var(--line);
+}
+.workspace-lab h2 {
+  font: 400 29px/1.2 var(--serif);
+  margin: 22px 0 12px;
+}
+.workspace-lab p:not(.workspace-label) {
+  color: var(--muted);
+  line-height: 1.7;
+}
+.workspace-status {
+  border-top: 1px solid var(--line);
+  margin-top: 28px;
+  padding-top: 18px;
+  color: #526654;
+  font-size: 13px;
+}
+.workspace-status span {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  background: #a97b50;
+  border-radius: 50%;
+  margin-right: 8px;
+}
+.workspace-message {
+  max-width: 680px;
+  padding: 80px 6%;
+  margin: auto;
+}
+.workspace-message h1 {
+  font-size: 42px;
+}
+@media (max-width: 900px) {
+  .workspace-layout {
+    grid-template-columns: 1fr;
+  }
+  .workspace-outline {
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+    padding: 20px 6%;
+  }
+  .workspace-outline ol {
+    display: flex;
+    overflow-x: auto;
+    margin: 8px 0 0;
+  }
+  .workspace-outline li {
+    flex: 0 0 210px;
+  }
+  .workspace-lesson {
+    padding: 45px 6%;
+  }
+  .workspace-lab {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+    padding: 28px 6%;
+  }
+}
+@media (max-width: 520px) {
+  .workspace-header {
+    gap: 14px;
+  }
+  .workspace-path {
+    display: none;
+  }
+}

@@ -1,0 +1,87 @@
+package runner
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestFixedSandboxAndManagedCleanup(t *testing.T) {
+	var calls [][]string
+	d := &Docker{run: func(_ context.Context, args ...string) ([]byte, error) {
+		calls = append(calls, append([]string(nil), args...))
+		if args[0] == "info" {
+			return []byte(`{"SecurityOptions":["name=seccomp","name=rootless"],"CgroupVersion":"2","CgroupDriver":"systemd"}`), nil
+		}
+		if args[0] == "ps" {
+			return []byte("bodha-123e4567-e89b-12d3-a456-426614174000-1\n"), nil
+		}
+		return []byte("ok"), nil
+	}}
+	id := "123e4567-e89b-12d3-a456-426614174000"
+	if err := d.Provision(context.Background(), id, 1); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(calls[2], " ")
+	for _, required := range []string{"--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=64", "--memory=384m", "--pull=never", Image} {
+		if !strings.Contains(joined, required) {
+			t.Fatalf("missing %s", required)
+		}
+	}
+	if err := d.Destroy(context.Background(), id, 1); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 6 || calls[5][0] != "rm" {
+		t.Fatal("managed container was not removed")
+	}
+	if err := d.Provision(context.Background(), "../../escape", 1); err == nil {
+		t.Fatal("invalid id accepted")
+	}
+}
+func TestCheckRejectsUnsafeEngine(t *testing.T) {
+	d := &Docker{run: func(context.Context, ...string) ([]byte, error) {
+		return []byte(`{"SecurityOptions":["name=seccomp"],"CgroupVersion":"2","CgroupDriver":"systemd"}`), nil
+	}}
+	if !errors.Is(d.Check(context.Background()), ErrUnsafe) {
+		t.Fatal("rootful engine accepted")
+	}
+}
+
+func TestTerminalRejectsUnmanagedSessionAndInvalidSize(t *testing.T) {
+	d := &Docker{run: func(context.Context, ...string) ([]byte, error) { return nil, nil }}
+	if _, err := d.OpenTerminal(context.Background(), "123e4567-e89b-12d3-a456-426614174000", 1); err == nil {
+		t.Fatal("terminal opened for an unmanaged session")
+	}
+	if err := (&Terminal{}).Resize(0, 80); !errors.Is(err, ErrInvalidTerminalSize) {
+		t.Fatalf("invalid terminal dimensions: %v", err)
+	}
+}
+
+func TestReaperOnlyRemovesExpiredManagedResources(t *testing.T) {
+	id := "123e4567-e89b-12d3-a456-426614174000"
+	resource := "bodha-" + id + "-1"
+	removed := false
+	d := &Docker{run: func(_ context.Context, args ...string) ([]byte, error) {
+		if args[0] == "rm" {
+			removed = true
+			return nil, nil
+		}
+		if strings.Contains(strings.Join(args, " "), "bodha.expires") {
+			return []byte(resource + " " + id + " 1 99\n"), nil
+		}
+		return []byte(resource + "\n"), nil
+	}}
+	if err := d.ReapExpired(context.Background(), time.Unix(98, 0)); err != nil || removed {
+		t.Fatal("live resource removed", err)
+	}
+	if err := d.ReapExpired(context.Background(), time.Unix(99, 0)); err != nil || !removed {
+		t.Fatal("expired resource not removed", err)
+	}
+	removed = false
+	d.run = func(context.Context, ...string) ([]byte, error) { return []byte("other " + id + " 1 99\n"), nil }
+	if err := d.ReapExpired(context.Background(), time.Unix(100, 0)); err == nil || removed {
+		t.Fatal("invalid label accepted")
+	}
+}

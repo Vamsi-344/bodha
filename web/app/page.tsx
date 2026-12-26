@@ -1,6 +1,7 @@
 "use client";
 
 import { FormEvent, useCallback, useEffect, useState } from "react";
+import Link from "next/link";
 
 type User = { email: string; csrfToken: string };
 type Challenge = { id: string; domain: string; title: string; lesson: string };
@@ -422,6 +423,12 @@ export default function Home() {
                   <div>
                     <h2>{item.title}</h2>
                     <p>{item.lesson}</p>
+                    <Link
+                      className="lesson-link"
+                      href={`/learn/${encodeURIComponent(item.id)}?path=${encodeURIComponent(selected.id)}`}
+                    >
+                      Read lesson <span aria-hidden="true">→</span>
+                    </Link>
                   </div>
                   <span className="status">Lab coming later</span>
                 </article>

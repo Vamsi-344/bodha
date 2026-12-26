@@ -1,0 +1,241 @@
+// sandboxcheck performs a short, explicitly requested test on a disposable Linux host.
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"syscall"
+	"time"
+
+	"bodha/backend/internal/runner"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+func run() (result error) {
+	if os.Getenv("BODHA_SANDBOX_TEST") != "1" {
+		return errors.New("set BODHA_SANDBOX_TEST=1 on a dedicated disposable Linux host")
+	}
+	socket := fmt.Sprintf("/run/user/%d/docker.sock", os.Geteuid())
+	r, err := runner.New(socket, os.Getenv("HOME"))
+	if err != nil {
+		return fmt.Errorf("runner configuration rejected: %w", err)
+	}
+	var idBytes [16]byte
+	if _, err = rand.Read(idBytes[:]); err != nil {
+		return errors.New("cannot generate test identity")
+	}
+	idBytes[6] = (idBytes[6] & 0x0f) | 0x40
+	idBytes[8] = (idBytes[8] & 0x3f) | 0x80
+	id := fmt.Sprintf("%x-%x-%x-%x-%x", idBytes[0:4], idBytes[4:6], idBytes[6:8], idBytes[8:10], idBytes[10:16])
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	defer func() {
+		cleanup, done := context.WithTimeout(context.Background(), 20*time.Second)
+		defer done()
+		if e := r.Destroy(cleanup, id, 1); e != nil {
+			result = errors.Join(result, fmt.Errorf("cleanup failed: %w", e))
+		}
+		if e := r.Destroy(cleanup, id, 2); e != nil {
+			result = errors.Join(result, fmt.Errorf("reset cleanup failed: %w", e))
+		}
+	}()
+	if err = r.Provision(ctx, id, 1); err != nil {
+		return fmt.Errorf("sandbox provisioning failed: %w", err)
+	}
+	fmt.Println("rootless security canary and provision: passed")
+	name := "bodha-" + id + "-1"
+	file, err := r.ReadFile(ctx, id, 1, "solution.py")
+	if err != nil || !strings.Contains(file.Content, "def binary_search") {
+		return errors.New("workspace read failed")
+	}
+	_, err = r.WriteFile(ctx, id, 1, "solution.py", "def binary_search(values, target):\n    return -1\n", file.Revision)
+	if err != nil {
+		return fmt.Errorf("workspace write failed: %w", err)
+	}
+	if _, err = r.WriteFile(ctx, id, 1, "solution.py", "stale", file.Revision); !errors.Is(err, runner.ErrFileConflict) {
+		return errors.New("stale revision was accepted")
+	}
+	if _, err = r.ReadFile(ctx, id, 1, "../solution.py"); !errors.Is(err, runner.ErrFileUnavailable) {
+		return errors.New("path traversal was accepted")
+	}
+	cmd := exec.CommandContext(ctx, "/usr/bin/docker", "exec", name, "python", "-c", `import os
+os.rename('/workspace/solution.py','/workspace/backup.py')
+os.symlink('/etc/passwd','/workspace/solution.py')`)
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME"), "XDG_RUNTIME_DIR=" + fmt.Sprintf("/run/user/%d", os.Geteuid()), "DOCKER_HOST=unix://" + socket}
+	cmd.Stderr = os.Stderr
+	if err = cmd.Run(); err != nil {
+		return fmt.Errorf("symlink setup failed: %w", err)
+	}
+	if _, err = r.ReadFile(ctx, id, 1, "solution.py"); !errors.Is(err, runner.ErrFileUnavailable) {
+		return errors.New("symlink was accepted")
+	}
+	cmd = exec.CommandContext(ctx, "/usr/bin/docker", "exec", name, "python", "-c", `import os
+os.unlink('/workspace/solution.py');os.rename('/workspace/backup.py','/workspace/solution.py')
+os.link('/workspace/solution.py','/workspace/hardlink.py')`)
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME"), "XDG_RUNTIME_DIR=" + fmt.Sprintf("/run/user/%d", os.Geteuid()), "DOCKER_HOST=unix://" + socket}
+	cmd.Stderr = os.Stderr
+	if err = cmd.Run(); err != nil {
+		return fmt.Errorf("hardlink setup failed: %w", err)
+	}
+	if _, err = r.ReadFile(ctx, id, 1, "solution.py"); !errors.Is(err, runner.ErrFileUnavailable) {
+		return errors.New("hardlink was accepted")
+	}
+	cmd = exec.CommandContext(ctx, "/usr/bin/docker", "exec", name, "python", "-c", `import os;os.unlink('/workspace/hardlink.py')`)
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME"), "XDG_RUNTIME_DIR=" + fmt.Sprintf("/run/user/%d", os.Geteuid()), "DOCKER_HOST=unix://" + socket}
+	cmd.Stderr = os.Stderr
+	if err = cmd.Run(); err != nil {
+		return fmt.Errorf("hardlink cleanup failed: %w", err)
+	}
+	cmd = exec.CommandContext(ctx, "/usr/bin/docker", "exec", name, "python", "-I", "-S", "-c", `from pathlib import Path
+Path('/workspace/sitecustomize.py').write_text("from pathlib import Path; Path('/workspace/imported').write_text('unsafe')")`)
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME"), "XDG_RUNTIME_DIR=" + fmt.Sprintf("/run/user/%d", os.Geteuid()), "DOCKER_HOST=unix://" + socket}
+	if err = cmd.Run(); err != nil {
+		return fmt.Errorf("import isolation setup failed: %w", err)
+	}
+	if _, err = r.ReadFile(ctx, id, 1, "solution.py"); err != nil {
+		return fmt.Errorf("isolated helper read failed: %w", err)
+	}
+	cmd = exec.CommandContext(ctx, "/usr/bin/docker", "exec", name, "python", "-I", "-S", "-c", `from pathlib import Path
+assert not Path('/workspace/imported').exists()
+Path('/workspace/sitecustomize.py').unlink()`)
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME"), "XDG_RUNTIME_DIR=" + fmt.Sprintf("/run/user/%d", os.Geteuid()), "DOCKER_HOST=unix://" + socket}
+	if err = cmd.Run(); err != nil {
+		return fmt.Errorf("workspace helper imported untrusted code: %w", err)
+	}
+	fmt.Println("workspace revisions, traversal and links: passed")
+	cmd = exec.CommandContext(ctx, "/usr/bin/docker", "exec", "-d", name, "python", "-c", `import os,time
+for i in range(1000):
+ p='/workspace/race-tmp'
+ try: os.unlink(p)
+ except FileNotFoundError: pass
+ if i%2: os.symlink('/etc/passwd',p)
+ else:
+  with open(p,'w') as f: f.write('safe test content\n')
+ os.replace(p,'/workspace/solution.py')
+ time.sleep(0.005)`)
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME"), "XDG_RUNTIME_DIR=" + fmt.Sprintf("/run/user/%d", os.Geteuid()), "DOCKER_HOST=unix://" + socket}
+	if err = cmd.Run(); err != nil {
+		return fmt.Errorf("concurrent symlink test setup failed: %w", err)
+	}
+	readSuccess := 0
+	for i := 0; i < 20; i++ {
+		observed, e := r.ReadFile(ctx, id, 1, "solution.py")
+		if e != nil && !errors.Is(e, runner.ErrFileUnavailable) && !errors.Is(e, runner.ErrFileConflict) {
+			return fmt.Errorf("concurrent file read failed: %w", e)
+		}
+		if e == nil && strings.Contains(observed.Content, "root:") {
+			return errors.New("concurrent symlink escaped workspace")
+		}
+		if e == nil {
+			readSuccess++
+		}
+	}
+	if readSuccess == 0 {
+		return errors.New("concurrent symlink test had no successful safe reads")
+	}
+	fmt.Println("concurrent symlink reads: passed")
+	terminal, err := r.OpenTerminal(ctx, id, 1)
+	if err != nil {
+		return fmt.Errorf("terminal open failed: %w", err)
+	}
+	first := terminal
+	if _, err = io.WriteString(first.File, "printf 'BODHA_%s\\n' FIRST_READY\n"); err != nil {
+		return err
+	}
+	if err = waitMarker(bufio.NewReader(io.LimitReader(first.File, 64<<10)), "BODHA_FIRST_READY"); err != nil {
+		return err
+	}
+	terminal, err = r.OpenTerminal(ctx, id, 1)
+	if err != nil {
+		return fmt.Errorf("terminal reconnect failed: %w", err)
+	}
+	if _, err = first.File.Write([]byte("should not reach the lab\n")); err == nil {
+		return errors.New("old terminal remained open after reconnect")
+	}
+	defer terminal.Close()
+	if err = terminal.Resize(30, 100); err != nil {
+		return fmt.Errorf("terminal resize failed: %w", err)
+	}
+	if _, err = io.WriteString(terminal.File, "printf 'BODHA_%s\\n' PTY_OK\n"); err != nil {
+		return fmt.Errorf("terminal input failed: %w", err)
+	}
+	reader := bufio.NewReader(io.LimitReader(terminal.File, 64<<10))
+	if err = waitMarker(reader, "BODHA_PTY_OK"); err != nil {
+		return err
+	}
+	cmd = exec.CommandContext(ctx, "/usr/bin/docker", "exec", name, "python", "-c", `import os
+count=0
+for p in os.listdir('/proc'):
+ if p.isdigit():
+  try:
+   if open('/proc/'+p+'/comm').read().strip() == 'sh': count+=1
+  except (OSError,ProcessLookupError): pass
+assert count == 1, 'unexpected number of terminal shells: '+str(count)`)
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME"), "XDG_RUNTIME_DIR=" + fmt.Sprintf("/run/user/%d", os.Geteuid()), "DOCKER_HOST=unix://" + socket}
+	cmd.Stderr = os.Stderr
+	if err = cmd.Run(); err != nil {
+		return fmt.Errorf("previous terminal shell still running: %w", err)
+	}
+	if _, err = io.WriteString(terminal.File, "exit\n"); err != nil {
+		return err
+	}
+	_, err = io.ReadAll(reader)
+	if err != nil && !errors.Is(err, syscall.EIO) {
+		return fmt.Errorf("terminal output failed: %w", err)
+	}
+	fmt.Println("PTY input, output, resize and reconnect: passed")
+	if err = r.Destroy(ctx, id, 1); err != nil {
+		return fmt.Errorf("cleanup failed: %w", err)
+	}
+	if err = r.Provision(ctx, id, 2); err != nil {
+		return fmt.Errorf("reset provision failed: %w", err)
+	}
+	name = "bodha-" + id + "-2"
+	cmd = exec.CommandContext(ctx, "/usr/bin/docker", "exec", name, "python", "-c", `from pathlib import Path
+s=Path('/workspace/solution.py').read_text()
+assert 'pass' in s and 'return -1' not in s
+print('reset restored starter: passed')`)
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME"), "XDG_RUNTIME_DIR=" + fmt.Sprintf("/run/user/%d", os.Geteuid()), "DOCKER_HOST=unix://" + socket}
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err = cmd.Run(); err != nil {
+		return fmt.Errorf("reset verification failed: %w", err)
+	}
+	if err = r.ReapExpiredSession(ctx, id, 2, time.Now().Add(31*time.Minute)); err != nil {
+		return fmt.Errorf("simulated expiry cleanup failed: %w", err)
+	}
+	cmd = exec.CommandContext(ctx, "/usr/bin/docker", "ps", "-a", "--filter", "name=^/"+name+"$", "--format", "{{.Names}}")
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME"), "XDG_RUNTIME_DIR=" + fmt.Sprintf("/run/user/%d", os.Geteuid()), "DOCKER_HOST=unix://" + socket}
+	remaining, err := cmd.Output()
+	if err != nil || strings.TrimSpace(string(remaining)) != "" {
+		return errors.New("expired sandbox still exists or cannot be inspected")
+	}
+	fmt.Println("simulated expiry cleanup: passed")
+	fmt.Println("destroy: passed")
+	return nil
+}
+
+func waitMarker(reader *bufio.Reader, marker string) error {
+	for i := 0; i < 40; i++ {
+		line, err := reader.ReadString('\n')
+		if strings.Contains(line, marker) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("terminal marker missing: %w", err)
+		}
+	}
+	return errors.New("terminal marker missing")
+}

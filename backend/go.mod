@@ -3,6 +3,7 @@ module bodha/backend
 go 1.25
 
 require (
+	github.com/creack/pty v1.1.24
 	github.com/gin-gonic/gin v1.11.0
 	github.com/goccy/go-yaml v1.18.0
 	github.com/jackc/pgx/v5 v5.7.6
