@@ -131,6 +131,15 @@ type Job struct {
 }
 
 func (s Store) Lease(ctx context.Context, duration time.Duration) (Job, error) {
+	return s.lease(ctx, duration, "")
+}
+
+// LeaseStop reserves only cleanup work, leaving provisioning disabled.
+func (s Store) LeaseStop(ctx context.Context, duration time.Duration) (Job, error) {
+	return s.lease(ctx, duration, "STOP")
+}
+
+func (s Store) lease(ctx context.Context, duration time.Duration, action string) (Job, error) {
 	var job Job
 	if duration < time.Second || duration > 5*time.Minute {
 		return job, ErrInvalid
@@ -138,31 +147,71 @@ func (s Store) Lease(ctx context.Context, duration time.Duration) (Job, error) {
 	err := s.DB.QueryRow(ctx, `UPDATE lab_jobs SET state='LEASED', lease_token=gen_random_uuid(), lease_until=now()+($1 * interval '1 millisecond'), attempt_count=attempt_count+1
 	 WHERE id=(SELECT j.id FROM lab_jobs j JOIN lab_sessions s ON s.id=j.lab_session_id
 	 WHERE j.generation=s.generation
+	 AND ($2='' OR j.action=$2)
 	 AND ((j.state='PENDING' AND j.run_after<=now()) OR (j.state='LEASED' AND j.lease_until<now()))
 	 AND ((j.action='PROVISION' AND s.state IN ('QUEUED','PROVISIONING') AND s.expires_at>now())
 	   OR (j.action='RESET' AND s.state='RESETTING' AND s.expires_at>now())
 	   OR (j.action='STOP' AND s.state='STOPPING'))
 	 ORDER BY j.run_after,j.created_at FOR UPDATE OF j SKIP LOCKED LIMIT 1)
- RETURNING id::text,lab_session_id::text,generation,action,lease_token::text`, duration.Milliseconds()).Scan(&job.ID, &job.SessionID, &job.Generation, &job.Action, &job.LeaseToken)
+ RETURNING id::text,lab_session_id::text,generation,action,lease_token::text`, duration.Milliseconds(), action).Scan(&job.ID, &job.SessionID, &job.Generation, &job.Action, &job.LeaseToken)
 	return job, err
 }
 
-// FinishLease rejects an expired or replaced lease; it does not imply runtime success.
+// QueueExpired atomically reserves cleanup before a session can be marked expired.
+func (s Store) QueueExpired(ctx context.Context) (int64, error) {
+	result, err := s.DB.Exec(ctx, `WITH expired AS (
+	 UPDATE lab_sessions SET state='STOPPING',updated_at=clock_timestamp()
+	 WHERE state IN ('QUEUED','PROVISIONING','READY','RESETTING') AND expires_at<=clock_timestamp()
+	 RETURNING id,generation
+	) INSERT INTO lab_jobs(lab_session_id,generation,action)
+	 SELECT id,generation,'STOP' FROM expired ON CONFLICT (lab_session_id,generation,action) DO NOTHING`)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+// FinishLease records a successful runtime operation and its state transition atomically.
 func (s Store) FinishLease(ctx context.Context, job Job) error {
-	if !uuid.MatchString(job.ID) || !uuid.MatchString(job.LeaseToken) {
+	if !uuid.MatchString(job.ID) || !uuid.MatchString(job.SessionID) || !uuid.MatchString(job.LeaseToken) || job.Generation < 1 || (job.Action != "PROVISION" && job.Action != "RESET" && job.Action != "STOP") {
 		return ErrInvalid
 	}
-	result, err := s.DB.Exec(ctx, `UPDATE lab_jobs j SET state='DONE',lease_token=NULL,lease_until=NULL
-	 FROM lab_sessions s WHERE j.lab_session_id=s.id AND j.generation=s.generation
-	 AND j.id=$1 AND j.state='LEASED' AND j.lease_token=$2 AND j.lease_until>now()
-	 AND ((j.action='PROVISION' AND s.state IN ('QUEUED','PROVISIONING') AND s.expires_at>now())
-	   OR (j.action='RESET' AND s.state='RESETTING' AND s.expires_at>now())
-	   OR (j.action='STOP' AND s.state='STOPPING'))`, job.ID, job.LeaseToken)
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var state string
+	err = tx.QueryRow(ctx, `SELECT s.state FROM lab_jobs j JOIN lab_sessions s ON s.id=j.lab_session_id
+	 WHERE j.id=$1 AND j.lab_session_id=$2 AND j.generation=$3 AND j.action=$4
+	 AND j.state='LEASED' AND j.lease_token=$5 AND j.lease_until>clock_timestamp()
+	 AND s.generation=j.generation
+	 AND ((j.action='PROVISION' AND s.state IN ('QUEUED','PROVISIONING') AND s.expires_at>clock_timestamp())
+	   OR (j.action='RESET' AND s.state='RESETTING' AND s.expires_at>clock_timestamp())
+	   OR (j.action='STOP' AND s.state='STOPPING')) FOR UPDATE OF s,j`, job.ID, job.SessionID, job.Generation, job.Action, job.LeaseToken).Scan(&state)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrConflict
+	}
+	if err != nil {
+		return err
+	}
+	result, err := tx.Exec(ctx, `UPDATE lab_sessions SET state=CASE WHEN $1='STOP' THEN
+	 CASE WHEN expires_at<=clock_timestamp() THEN 'EXPIRED' ELSE 'STOPPED' END ELSE 'READY' END,
+	 updated_at=clock_timestamp() WHERE id=$2 AND generation=$3 AND state=$4
+	 AND ($1='STOP' OR expires_at>clock_timestamp())`, job.Action, job.SessionID, job.Generation, state)
 	if err != nil {
 		return err
 	}
 	if result.RowsAffected() != 1 {
 		return ErrConflict
 	}
-	return nil
+	result, err = tx.Exec(ctx, `UPDATE lab_jobs SET state='DONE',lease_token=NULL,lease_until=NULL
+	 WHERE id=$1 AND state='LEASED' AND lease_token=$2 AND lease_until>clock_timestamp()`, job.ID, job.LeaseToken)
+	if err != nil {
+		return err
+	}
+	if result.RowsAffected() != 1 {
+		return ErrConflict
+	}
+	return tx.Commit(ctx)
 }

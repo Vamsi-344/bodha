@@ -19,6 +19,19 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+type cleanupRuntime struct {
+	calls int
+	fail  bool
+}
+
+func (r *cleanupRuntime) Destroy(_ context.Context, _ string, _ int) error {
+	r.calls++
+	if r.fail {
+		return errors.New("runner unavailable")
+	}
+	return nil
+}
+
 func TestIntegration(t *testing.T) {
 	url := os.Getenv("BODHA_TEST_DATABASE_URL")
 	if url == "" {
@@ -300,14 +313,22 @@ func TestIntegration(t *testing.T) {
 	if err = store.FinishLease(ctx, job); !errors.Is(err, lab.ErrConflict) {
 		t.Fatalf("stale lease: %v", err)
 	}
-	if err = store.FinishLease(ctx, reclaimed); err != nil {
-		t.Fatalf("finish: %v", err)
-	}
 	if _, err = store.IssueTicket(ctx, ownerID, session.ID); !errors.Is(err, lab.ErrNotFound) {
 		t.Fatalf("ticket for queued lab: %v", err)
 	}
-	if _, err = db.Exec(ctx, "UPDATE lab_sessions SET state='READY' WHERE id=$1", session.ID); err != nil {
-		t.Fatal(err)
+	wrongJob := reclaimed
+	wrongJob.Action = "STOP"
+	if err = store.FinishLease(ctx, wrongJob); !errors.Is(err, lab.ErrConflict) {
+		t.Fatalf("wrong action accepted: %v", err)
+	}
+	if err = store.FinishLease(ctx, reclaimed); err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	if ready, e := store.Get(ctx, ownerID, session.ID); e != nil || ready.State != "READY" {
+		t.Fatalf("successful provision did not atomically mark ready: %#v %v", ready, e)
+	}
+	if err = store.FinishLease(ctx, reclaimed); !errors.Is(err, lab.ErrConflict) {
+		t.Fatalf("completed lease replay accepted: %v", err)
 	}
 	if _, err = store.IssueTicket(ctx, otherID, session.ID); !errors.Is(err, lab.ErrNotFound) {
 		t.Fatalf("cross-user ticket: %v", err)
@@ -362,6 +383,42 @@ func TestIntegration(t *testing.T) {
 	}
 	if used, err := store.ConsumeTicket(ctx, ownerID, session.ID, expiredTicket); err != nil || used {
 		t.Fatalf("expired ticket: %v %v", used, err)
+	}
+	if _, err = db.Exec(ctx, "UPDATE lab_sessions SET state='PROVISIONING' WHERE id=$1", session.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(ctx, "INSERT INTO lab_jobs(lab_session_id,generation,action) SELECT id,generation,'PROVISION' FROM lab_sessions WHERE id=$1", session.ID); err != nil {
+		t.Fatal(err)
+	}
+	lateJob, err := store.Lease(ctx, time.Minute)
+	if err != nil {
+		t.Fatalf("lease deadline test: %v", err)
+	}
+	if _, err = db.Exec(ctx, "UPDATE lab_sessions SET expires_at=now()-interval '1 second' WHERE id=$1", session.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err = store.FinishLease(ctx, lateJob); !errors.Is(err, lab.ErrConflict) {
+		t.Fatalf("expired provision was marked ready: %v", err)
+	}
+	runtime := &cleanupRuntime{fail: true}
+	if err = store.CleanupOnce(ctx, runtime); err == nil {
+		t.Fatal("runner failure was not reported")
+	}
+	if stopped, e := store.Get(ctx, ownerID, session.ID); e != nil || stopped.State != "STOPPING" {
+		t.Fatalf("failed cleanup marked expired: %#v %v", stopped, e)
+	}
+	if _, err = db.Exec(ctx, "UPDATE lab_jobs SET lease_until=now()-interval '1 second' WHERE lab_session_id=$1 AND action='STOP'", session.ID); err != nil {
+		t.Fatal(err)
+	}
+	runtime.fail = false
+	if err = store.CleanupOnce(ctx, runtime); err != nil {
+		t.Fatalf("cleanup retry: %v", err)
+	}
+	if stopped, e := store.Get(ctx, ownerID, session.ID); e != nil || stopped.State != "EXPIRED" || runtime.calls != 2 {
+		t.Fatalf("cleanup retry did not finalize expiry: %#v %v calls=%d", stopped, e, runtime.calls)
+	}
+	if err = store.CleanupOnce(ctx, runtime); err != nil || runtime.calls != 2 {
+		t.Fatalf("cleanup was not idempotent: %v calls=%d", err, runtime.calls)
 	}
 	body["diagnosticAnswers"] = map[string]string{"dsa-1": "sorted", "dsa-2": "long", "dsa-3": "halve"}
 	w = request("POST", "/api/v1/paths", body, owner, csrf, "http://localhost:3000")
