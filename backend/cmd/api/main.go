@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"log"
+	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"time"
 
 	"bodha/backend/internal/catalog"
@@ -55,6 +57,14 @@ func main() {
 		s.Terminal = client
 		s.Workspace = client
 	}
-	server := &http.Server{Addr: "127.0.0.1:8080", Handler: s.Router(), ReadHeaderTimeout: 5 * time.Second}
+	addr := "127.0.0.1:8080"
+	if port := os.Getenv("PORT"); port != "" {
+		number, err := strconv.Atoi(port)
+		if !secure || err != nil || number < 1 || number > 65535 {
+			log.Fatal("PORT requires a valid production port and HTTPS origin")
+		}
+		addr = net.JoinHostPort("0.0.0.0", port)
+	}
+	server := &http.Server{Addr: addr, Handler: s.Router(), ReadHeaderTimeout: 5 * time.Second}
 	log.Fatal(server.ListenAndServe())
 }

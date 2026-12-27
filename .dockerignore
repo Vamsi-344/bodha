@@ -1,0 +1,8 @@
+**
+!backend/
+!backend/**
+!content/
+!content/catalog.yaml
+!infra/
+!infra/Dockerfile.api
+**/.env*
