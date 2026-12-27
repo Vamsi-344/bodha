@@ -32,8 +32,10 @@ function writeSession(key: string, value: string | null) {
 }
 
 async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const timeout = AbortSignal.timeout(15000);
   const response = await fetch(`/api/v1${path}`, {
     ...options,
+    signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
     headers: {
       ...(options.body ? { "Content-Type": "application/json" } : {}),
       ...options.headers,
@@ -148,11 +150,21 @@ export default function LabPanel({ pathId, challengeId }: { pathId: string; chal
   const [fileGeneration, setFileGeneration] = useState<number | null>(null);
   const polls = useRef(0);
   const key = useRef<string | null>(null);
+  const lastEditorActivity = useRef(0);
   const supported = challengeId === "dsa-binary-search";
   const ready = lab?.state === "READY";
   const labId = lab?.id;
   const generation = lab?.generation;
   const storageKey = `bodha:lab:${pathId}:${challengeId}`;
+
+  function edit(value: string) {
+    setContent(value);
+    if (!lab || Date.now() - lastEditorActivity.current < 30000) return;
+    lastEditorActivity.current = Date.now();
+    void api(`/labs/${encodeURIComponent(lab.id)}/activity`, {
+      method: "POST", headers: { "X-CSRF-Token": csrf }, body: "{}",
+    }).catch(() => setMessage("Could not refresh lab activity. Save your work and reconnect."));
+  }
 
   useEffect(() => {
     const controller = new AbortController();
@@ -229,6 +241,25 @@ export default function LabPanel({ pathId, challengeId }: { pathId: string; chal
       .catch(() => { if (!controller.signal.aborted) setMessage("Could not load the exercise file."); });
     return () => controller.abort();
   }, [labId, generation, ready]);
+
+  useEffect(() => {
+    if (!ready || !labId) return;
+    const id = labId;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    async function check() {
+      try {
+        const next = await api<Lab>(`/labs/${encodeURIComponent(id)}`, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        setLab((current) => current?.id === id && current.state === "READY" && current.generation === generation ? next : current);
+      } catch {
+        // A transport failure cannot tell us whether the lab has expired.
+      }
+      if (!controller.signal.aborted) timer = setTimeout(check, 5000);
+    }
+    timer = setTimeout(check, 5000);
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [ready, labId, generation]);
 
   async function save() {
     if (!lab || !file) return;
@@ -311,7 +342,7 @@ export default function LabPanel({ pathId, challengeId }: { pathId: string; chal
       {lab && !ready && message && ["QUEUED", "PROVISIONING", "RESETTING", "STOPPING"].includes(lab.state) && <button type="button" disabled={busy} onClick={retryStatus}>Retry status</button>}
       {lab && ["STOPPED", "EXPIRED", "FAILED"].includes(lab.state) && <button type="button" className="primary" onClick={() => { writeSession(storageKey, null); writeSession(`${storageKey}:request`, null); key.current = null; setLab(null); setFile(null); setMessage(""); }}>Start another lab</button>}
       {lab && ready && <div className="practice-actions"><button type="button" disabled={busy} onClick={() => changeLab("reset")}>Reset lab</button><button type="button" disabled={busy} onClick={() => changeLab("stop")}>Stop lab</button></div>}
-      {ready && file && fileGeneration === lab?.generation && <section className="practice-editor"><div className="practice-bar"><h3>solution.py</h3><div>{conflict && <button type="button" disabled={saving} onClick={reloadFile}>Reload</button>} <button type="button" disabled={saving || content === file.content} onClick={save}>{saving ? "Saving…" : "Save"}</button></div></div><Editor height="280px" language="python" value={content} onChange={(value) => setContent(value ?? "")} options={{ minimap: { enabled: false }, fontSize: 13, scrollBeyondLastLine: false, automaticLayout: true }} /></section>}
+      {ready && file && fileGeneration === lab?.generation && <section className="practice-editor"><div className="practice-bar"><h3>solution.py</h3><div>{conflict && <button type="button" disabled={saving} onClick={reloadFile}>Reload</button>} <button type="button" disabled={saving || content === file.content} onClick={save}>{saving ? "Saving…" : "Save"}</button></div></div><Editor height="280px" language="python" value={content} onChange={(value) => edit(value ?? "")} options={{ minimap: { enabled: false }, fontSize: 13, scrollBeyondLastLine: false, automaticLayout: true }} /></section>}
       {ready && csrf && lab && <TerminalPane lab={lab} csrf={csrf} />}
       {message && <p className="practice-message" role="status">{message}</p>}
     </aside>

@@ -30,6 +30,11 @@ func (s *Server) readyTerminal(ctx context.Context, owner, id string) (lab.Sessi
 	if err != nil || session.State != "READY" || !session.ExpiresAt.After(time.Now()) {
 		return lab.Session{}, false
 	}
+	var active bool
+	if err = s.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM lab_sessions WHERE id=$1 AND user_id=$2 AND generation=$3
+	 AND state='READY' AND expires_at>clock_timestamp() AND last_active_at>clock_timestamp()-interval '10 minutes')`, session.ID, owner, session.Generation).Scan(&active); err != nil || !active {
+		return lab.Session{}, false
+	}
 	ready, err := s.Terminal.Ready(ctx)
 	if err != nil || !ready {
 		return lab.Session{}, false
@@ -124,6 +129,36 @@ func (s *Server) terminalSocket(c *gin.Context) {
 			if err != nil || kind != websocket.TextMessage {
 				return
 			}
+			if input {
+				var message struct {
+					Type string `json:"type"`
+					Data string `json:"data"`
+					Rows uint16 `json:"rows"`
+					Cols uint16 `json:"cols"`
+				}
+				decoder := json.NewDecoder(bytes.NewReader(data))
+				decoder.DisallowUnknownFields()
+				var extra any
+				if decoder.Decode(&message) != nil || decoder.Decode(&extra) != io.EOF {
+					return
+				}
+				switch message.Type {
+				case "input":
+					if len(message.Data) == 0 || len(message.Data) > 4096 || message.Rows != 0 || message.Cols != 0 || !s.recordTerminalActivity(ctx, a.ID, session.ID, session.Generation, sessionToken) {
+						return
+					}
+				case "resize":
+					if message.Data != "" || message.Rows < 1 || message.Rows > 100 || message.Cols < 1 || message.Cols > 240 {
+						return
+					}
+				case "ping":
+					if message.Data != "" || message.Rows != 0 || message.Cols != 0 {
+						return
+					}
+				default:
+					return
+				}
+			}
 			_ = dst.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if dst.WriteMessage(kind, data) != nil {
 				return
@@ -163,6 +198,16 @@ func (s *Server) terminalAuthorized(ctx context.Context, owner, id string, gener
 	var valid bool
 	err := s.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sessions a JOIN users u ON u.id=a.user_id
 	 JOIN lab_sessions l ON l.user_id=u.id WHERE a.token_hash=$1 AND u.id=$2 AND l.id=$3 AND l.generation=$4
-	 AND a.revoked_at IS NULL AND a.expires_at>now() AND u.disabled_at IS NULL AND l.state='READY' AND l.expires_at>now())`, auth.HashToken(token), owner, id, generation).Scan(&valid)
+	 AND a.revoked_at IS NULL AND a.expires_at>now() AND u.disabled_at IS NULL AND l.state='READY' AND l.expires_at>clock_timestamp()
+	 AND l.last_active_at>clock_timestamp()-interval '10 minutes')`, auth.HashToken(token), owner, id, generation).Scan(&valid)
 	return err == nil && valid
+}
+
+func (s *Server) recordTerminalActivity(ctx context.Context, owner, id string, generation int, token string) bool {
+	result, err := s.DB.Exec(ctx, `UPDATE lab_sessions l SET last_active_at=clock_timestamp()
+	 WHERE l.id=$1 AND l.user_id=$2 AND l.generation=$3 AND l.state='READY' AND l.expires_at>clock_timestamp()
+	 AND l.last_active_at>clock_timestamp()-interval '10 minutes'
+	 AND EXISTS (SELECT 1 FROM sessions a JOIN users u ON u.id=a.user_id WHERE a.token_hash=$4 AND u.id=l.user_id
+	 AND a.revoked_at IS NULL AND a.expires_at>clock_timestamp() AND u.disabled_at IS NULL)`, id, owner, generation, auth.HashToken(token))
+	return err == nil && result.RowsAffected() == 1
 }

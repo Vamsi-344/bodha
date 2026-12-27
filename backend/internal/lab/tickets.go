@@ -20,7 +20,8 @@ func (s Store) IssueTicket(ctx context.Context, owner, sessionID string) (string
 	var id string
 	err = s.DB.QueryRow(ctx, `INSERT INTO terminal_tickets(token_hash,lab_session_id,user_id,generation,expires_at)
  SELECT $1,id,user_id,generation,LEAST(expires_at,now()+interval '30 seconds') FROM lab_sessions
- WHERE id=$2 AND user_id=$3 AND state='READY' AND expires_at>now() RETURNING lab_session_id::text`, auth.HashToken(token), sessionID, owner).Scan(&id)
+ WHERE id=$2 AND user_id=$3 AND state='READY' AND expires_at>clock_timestamp()
+ AND last_active_at>clock_timestamp()-interval '10 minutes' RETURNING lab_session_id::text`, auth.HashToken(token), sessionID, owner).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", ErrNotFound
 	}
@@ -37,7 +38,8 @@ func (s Store) ConsumeTicket(ctx context.Context, owner, sessionID, token string
 	}
 	result, err := s.DB.Exec(ctx, `UPDATE terminal_tickets t SET consumed_at=now() FROM lab_sessions s
  WHERE t.token_hash=$1 AND t.lab_session_id=s.id AND t.user_id=s.user_id AND t.user_id=$2 AND s.id=$3
- AND t.generation=s.generation AND t.expires_at>now() AND t.consumed_at IS NULL AND s.state='READY' AND s.expires_at>now()`, auth.HashToken(token), owner, sessionID)
+ AND t.generation=s.generation AND t.expires_at>now() AND t.consumed_at IS NULL AND s.state='READY' AND s.expires_at>clock_timestamp()
+ AND s.last_active_at>clock_timestamp()-interval '10 minutes'`, auth.HashToken(token), owner, sessionID)
 	if err != nil {
 		return false, err
 	}

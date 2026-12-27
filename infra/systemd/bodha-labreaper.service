@@ -4,5 +4,6 @@ After=docker.service
 
 [Service]
 Type=oneshot
+EnvironmentFile=%h/.config/bodha/labreaper.env
 ExecStart=%h/.local/bin/bodha-labreaper
-TimeoutStartSec=25s
+TimeoutStartSec=45s

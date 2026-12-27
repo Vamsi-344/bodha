@@ -38,6 +38,17 @@ func TestWatchdogRequiresSuccessfulRecentSweep(t *testing.T) {
 	if err := d.ReapAndHeartbeat(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	if err := d.ReapAndHeartbeatAfter(context.Background(), func(context.Context) error {
+		if !errors.Is(d.WatchdogHealthy(time.Now()), ErrWatchdogUnavailable) {
+			t.Error("admission stayed open during reconciliation")
+		}
+		return errors.New("database unavailable")
+	}); err == nil || !errors.Is(d.WatchdogHealthy(time.Now()), ErrWatchdogUnavailable) {
+		t.Fatal("failed database reconciliation left admission open")
+	}
+	if err := d.ReapAndHeartbeat(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	fail = true
 	if err := d.ReapAndHeartbeat(context.Background()); err == nil {
 		t.Fatal("failed sweep accepted")

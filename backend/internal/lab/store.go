@@ -132,8 +132,9 @@ func (s Store) RequestReset(ctx context.Context, owner, id string) error {
 	}
 	defer tx.Rollback(ctx)
 	var generation int
-	err = tx.QueryRow(ctx, `UPDATE lab_sessions SET state='RESETTING',updated_at=clock_timestamp()
+	err = tx.QueryRow(ctx, `UPDATE lab_sessions SET state='RESETTING',last_active_at=clock_timestamp(),updated_at=clock_timestamp()
 	 WHERE id=$1 AND user_id=$2 AND state='READY' AND expires_at>clock_timestamp()
+	 AND last_active_at>clock_timestamp()-interval '10 minutes'
 	 RETURNING generation`, id, owner).Scan(&generation)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
@@ -319,8 +320,9 @@ func (s Store) RetryProvision(ctx context.Context, job Job) error {
 // QueueExpired atomically reserves cleanup before a session can be marked expired.
 func (s Store) QueueExpired(ctx context.Context) (int64, error) {
 	result, err := s.DB.Exec(ctx, `WITH expired AS (
-	 UPDATE lab_sessions SET state='STOPPING',updated_at=clock_timestamp()
-	 WHERE state IN ('QUEUED','PROVISIONING','READY','RESETTING') AND expires_at<=clock_timestamp()
+	 UPDATE lab_sessions SET state='STOPPING',error_code=CASE WHEN expires_at<=clock_timestamp() THEN 'EXPIRED' ELSE 'IDLE_EXPIRED' END,updated_at=clock_timestamp()
+	 WHERE state IN ('QUEUED','PROVISIONING','READY','RESETTING')
+	 AND (expires_at<=clock_timestamp() OR (state='READY' AND last_active_at<=clock_timestamp()-interval '10 minutes'))
 	 RETURNING id,generation
 	) INSERT INTO lab_jobs(lab_session_id,generation,action)
 	 SELECT id,generation,'STOP' FROM expired ON CONFLICT (lab_session_id,generation,action) DO NOTHING`)
@@ -354,7 +356,8 @@ func (s Store) FinishLease(ctx context.Context, job Job) error {
 		return err
 	}
 	result, err := tx.Exec(ctx, `UPDATE lab_sessions SET state=CASE WHEN $1='STOP' THEN
-	 CASE WHEN expires_at<=clock_timestamp() THEN 'EXPIRED' WHEN error_code='RUNTIME_MISSING' THEN 'FAILED' ELSE 'STOPPED' END ELSE 'READY' END,
+	 CASE WHEN expires_at<=clock_timestamp() OR error_code IN ('EXPIRED','IDLE_EXPIRED') THEN 'EXPIRED' WHEN error_code='RUNTIME_MISSING' THEN 'FAILED' ELSE 'STOPPED' END ELSE 'READY' END,
+	 last_active_at=CASE WHEN $1='PROVISION' THEN clock_timestamp() ELSE last_active_at END,
 	 updated_at=clock_timestamp() WHERE id=$2 AND generation=$3 AND state=$4
 	 AND ($1='STOP' OR expires_at>clock_timestamp())`, job.Action, job.SessionID, job.Generation, state)
 	if err != nil {

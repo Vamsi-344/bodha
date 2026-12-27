@@ -35,6 +35,11 @@ func (d *Docker) WatchdogHealthy(now time.Time) error {
 // ReapAndHeartbeat invalidates the old heartbeat before sweeping, and only
 // publishes a fresh one after every eligible container has been reconciled.
 func (d *Docker) ReapAndHeartbeat(ctx context.Context) error {
+	return d.ReapAndHeartbeatAfter(ctx, nil)
+}
+
+// ReapAndHeartbeatAfter runs additional reconciliation while admission is closed.
+func (d *Docker) ReapAndHeartbeatAfter(ctx context.Context, reconcile func(context.Context) error) error {
 	if d.healthDir == "" {
 		return ErrWatchdogUnavailable
 	}
@@ -43,27 +48,40 @@ func (d *Docker) ReapAndHeartbeat(ctx context.Context) error {
 		return err
 	}
 	defer unlock()
+	fail := func(cause error) error {
+		cleanup, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		return errors.Join(cause, d.FenceAll(cleanup))
+	}
 	path := filepath.Join(d.healthDir, watchdogFile)
 	if err = os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		return fail(err)
+	}
+	if reconcile != nil {
+		if err = reconcile(ctx); err != nil {
+			return fail(err)
+		}
 	}
 	if err = d.ReapExpired(ctx, time.Now()); err != nil {
-		return err
+		return fail(err)
 	}
 	if err = ctx.Err(); err != nil {
-		return err
+		return fail(err)
 	}
 	file, err := os.CreateTemp(d.healthDir, ".bodha-heartbeat-")
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	defer os.Remove(file.Name())
 	if _, err = file.Write([]byte("1")); err != nil {
 		_ = file.Close()
-		return err
+		return fail(err)
 	}
 	if err = errors.Join(file.Sync(), file.Close()); err != nil {
-		return err
+		return fail(err)
 	}
-	return os.Rename(file.Name(), path)
+	if err = os.Rename(file.Name(), path); err != nil {
+		return fail(err)
+	}
+	return nil
 }

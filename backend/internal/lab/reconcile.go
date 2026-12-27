@@ -2,6 +2,38 @@ package lab
 
 import "context"
 
+// ReapStopping fences each cleanup-reserved generation independently of job leases.
+func (s Store) ReapStopping(ctx context.Context, runtime CleanupRuntime) error {
+	rows, err := s.DB.Query(ctx, `SELECT id::text,generation FROM lab_sessions WHERE state='STOPPING'`)
+	if err != nil {
+		return err
+	}
+	type identity struct {
+		id         string
+		generation int
+	}
+	var labs []identity
+	for rows.Next() {
+		var lab identity
+		if err = rows.Scan(&lab.id, &lab.generation); err != nil {
+			rows.Close()
+			return err
+		}
+		labs = append(labs, lab)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	for _, lab := range labs {
+		if err = runtime.Destroy(ctx, lab.id, lab.generation); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type StatusRuntime interface {
 	Running(context.Context, string, int) (bool, error)
 }

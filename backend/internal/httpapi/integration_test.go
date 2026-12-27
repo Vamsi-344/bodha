@@ -723,11 +723,28 @@ func TestIntegration(t *testing.T) {
 	if err = conn.ReadJSON(&frame); err != nil || frame["state"] != "ready" {
 		t.Fatalf("terminal ready: %#v %v", frame, err)
 	}
+	if _, err = db.Exec(ctx, `UPDATE lab_sessions SET last_active_at=clock_timestamp()-interval '9 minutes' WHERE id=$1`, session3.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err = conn.WriteJSON(map[string]string{"type": "ping"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = conn.ReadJSON(&frame); err != nil || frame["type"] != "ping" {
+		t.Fatalf("terminal ping relay: %#v %v", frame, err)
+	}
+	var pingKeptOldActivity bool
+	if err = db.QueryRow(ctx, `SELECT last_active_at<clock_timestamp()-interval '8 minutes' FROM lab_sessions WHERE id=$1`, session3.ID).Scan(&pingKeptOldActivity); err != nil || !pingKeptOldActivity {
+		t.Fatalf("terminal ping changed idle activity: %v", err)
+	}
 	if err = conn.WriteJSON(map[string]string{"type": "input", "data": "pwd\n"}); err != nil {
 		t.Fatal(err)
 	}
 	if err = conn.ReadJSON(&frame); err != nil || frame["data"] != "pwd\n" {
 		t.Fatalf("terminal relay: %#v %v", frame, err)
+	}
+	var terminalRefreshed bool
+	if err = db.QueryRow(ctx, `SELECT last_active_at>clock_timestamp()-interval '1 minute' FROM lab_sessions WHERE id=$1`, session3.ID).Scan(&terminalRefreshed); err != nil || !terminalRefreshed {
+		t.Fatalf("terminal input did not refresh idle activity: %v", err)
 	}
 	replayConn, _, err := websocket.DefaultDialer.Dial(wsURL, headers)
 	if err != nil {
@@ -875,6 +892,48 @@ func TestIntegration(t *testing.T) {
 	}
 	if response := createRequest(newKey, changedInput); response.Code != 404 {
 		t.Fatalf("unowned path accepted: %d %s", response.Code, response.Body)
+	}
+	if err = store.ProvisionOnce(ctx, provisioner); err != nil {
+		t.Fatalf("idle test provisioning: %v", err)
+	}
+	activityPath := "/api/v1/labs/" + apiLab.ID + "/activity"
+	if _, err = db.Exec(ctx, `UPDATE lab_sessions SET last_active_at=clock_timestamp()-interval '9 minutes' WHERE id=$1`, apiLab.ID); err != nil {
+		t.Fatal(err)
+	}
+	if w = request("POST", activityPath, map[string]string{}, other, otherCSRF, "http://localhost:3000"); w.Code != 503 {
+		t.Fatalf("cross-owner editor activity: %d", w.Code)
+	}
+	if w = request("POST", activityPath, map[string]string{}, owner, "wrong", "http://localhost:3000"); w.Code != 403 {
+		t.Fatalf("editor activity without CSRF: %d", w.Code)
+	}
+	if w = request("POST", activityPath, map[string]string{}, owner, csrf, "http://localhost:3000"); w.Code != 200 {
+		t.Fatalf("editor activity: %d %s", w.Code, w.Body)
+	}
+	var refreshed bool
+	if err = db.QueryRow(ctx, `SELECT last_active_at>clock_timestamp()-interval '1 minute' FROM lab_sessions WHERE id=$1`, apiLab.ID).Scan(&refreshed); err != nil || !refreshed {
+		t.Fatalf("editor activity not recorded: %v", err)
+	}
+	if _, err = db.Exec(ctx, `UPDATE lab_sessions SET last_active_at=clock_timestamp()-interval '11 minutes' WHERE id=$1`, apiLab.ID); err != nil {
+		t.Fatal(err)
+	}
+	if w = request("POST", activityPath, map[string]string{}, owner, csrf, "http://localhost:3000"); w.Code != 503 {
+		t.Fatalf("expired lab revived by activity: %d", w.Code)
+	}
+	if _, err = store.QueueExpired(ctx); err != nil {
+		t.Fatalf("queue idle cleanup: %v", err)
+	}
+	if state, err := store.Get(ctx, ownerID, apiLab.ID); err != nil || state.State != "STOPPING" {
+		t.Fatalf("idle lab not fenced: %#v %v", state, err)
+	}
+	watchdogRuntime := &cleanupRuntime{}
+	if err = store.ReapStopping(ctx, watchdogRuntime); err != nil || watchdogRuntime.calls != 1 {
+		t.Fatalf("watchdog did not independently destroy idle lab: %d %v", watchdogRuntime.calls, err)
+	}
+	if err = store.CleanupOnce(ctx, provisioner); err != nil {
+		t.Fatalf("idle cleanup: %v", err)
+	}
+	if state, err := store.Get(ctx, ownerID, apiLab.ID); err != nil || state.State != "EXPIRED" {
+		t.Fatalf("idle lab not expired after cleanup: %#v %v", state, err)
 	}
 	body["diagnosticAnswers"] = map[string]string{"dsa-1": "sorted", "dsa-2": "long", "dsa-3": "halve"}
 	w = request("POST", "/api/v1/paths", body, owner, csrf, "http://localhost:3000")

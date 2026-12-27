@@ -73,6 +73,7 @@ func (s *Server) Router() *gin.Engine {
 	v.POST("/labs/:id/reset", s.resetLab)
 	v.POST("/labs/:id/stop", s.stopLab)
 	v.POST("/labs/:id/terminal-ticket", s.issueTerminalTicket)
+	v.POST("/labs/:id/activity", s.editorActivity)
 	v.GET("/labs/:id/terminal", s.terminalSocket)
 	v.GET("/labs/:id/files/:path", s.readLabFile)
 	v.PUT("/labs/:id/files/:path", s.writeLabFile)

@@ -3,8 +3,10 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -57,6 +59,11 @@ func run() (result error) {
 		}
 		if e := r.Destroy(cleanup, id, 3); e != nil {
 			result = errors.Join(result, fmt.Errorf("deadline cleanup failed: %w", e))
+		}
+		for _, generation := range []int{4, 5} {
+			if e := r.Destroy(cleanup, id, generation); e != nil {
+				result = errors.Join(result, fmt.Errorf("service cleanup failed: %w", e))
+			}
 		}
 	}()
 	if err = r.Provision(ctx, id, 1, time.Now().Add(29*time.Minute)); err != nil {
@@ -366,7 +373,113 @@ print('reset restored starter: passed')`)
 		fmt.Println("authoritative deadline and independent container exit: passed")
 	}
 	fmt.Println("destroy: passed")
+	if err = checkLabService(ctx, r, id); err != nil {
+		return fmt.Errorf("private lab lifecycle failed: %w", err)
+	}
+	fmt.Println("private lab service provision, editor, terminal, reset and stop: passed")
 	return nil
+}
+
+func checkLabService(ctx context.Context, runtime *runner.Docker, id string) error {
+	dir, err := os.MkdirTemp(fmt.Sprintf("/run/user/%d", os.Geteuid()), "bodha-service-test-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	socket := filepath.Join(dir, "runner.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	if err = os.Chmod(socket, 0600); err != nil {
+		return err
+	}
+	server := &http.Server{Handler: runner.LabHandler(runtime), ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = server.Serve(listener) }()
+	defer server.Close()
+	httpClient := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	}}, Timeout: 90 * time.Second}
+	defer httpClient.CloseIdleConnections()
+	post := func(path string, generation int, expiry time.Time) error {
+		body := map[string]any{"sessionId": id, "generation": generation}
+		if !expiry.IsZero() {
+			body["expiresAt"] = expiry
+		}
+		data, _ := json.Marshal(body)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://runner"+path, bytes.NewReader(data))
+		if err != nil {
+			return err
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("%s returned %d", path, resp.StatusCode)
+		}
+		return nil
+	}
+	client, err := runnerclient.New(socket)
+	if err != nil {
+		return err
+	}
+	if ok, err := client.Ready(ctx); err != nil || !ok {
+		return errors.New("service not ready")
+	}
+	deadline := time.Now().Add(2 * time.Minute)
+	if err = post("/v1/provision", 4, deadline); err != nil {
+		return err
+	}
+	file, err := client.ReadFile(ctx, id, 4, "solution.py")
+	if err != nil {
+		return err
+	}
+	if _, err = client.WriteFile(ctx, id, 4, "solution.py", "# lab service test\n", file.Revision); err != nil {
+		return err
+	}
+	conn, err := client.OpenTerminal(ctx, id, 4)
+	if err != nil {
+		return err
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	var msg map[string]string
+	if err = conn.ReadJSON(&msg); err != nil || msg["state"] != "ready" {
+		conn.Close()
+		return errors.New("service terminal not ready")
+	}
+	if err = conn.WriteJSON(map[string]string{"type": "input", "data": "cat /workspace/solution.py\n"}); err != nil {
+		conn.Close()
+		return err
+	}
+	var output strings.Builder
+	for output.Len() < 64<<10 && !strings.Contains(output.String(), "# lab service test") {
+		msg = nil
+		if err = conn.ReadJSON(&msg); err != nil {
+			conn.Close()
+			return err
+		}
+		if msg["type"] == "output" {
+			output.WriteString(msg["data"])
+		}
+	}
+	_ = conn.Close()
+	if !strings.Contains(output.String(), "# lab service test") {
+		return errors.New("edited file not visible in terminal")
+	}
+	if err = post("/v1/destroy", 4, time.Time{}); err != nil {
+		return err
+	}
+	if err = post("/v1/provision", 5, deadline); err != nil {
+		return err
+	}
+	file, err = client.ReadFile(ctx, id, 5, "solution.py")
+	if err != nil || !strings.Contains(file.Content, "def binary_search") {
+		return errors.New("reset did not restore starter")
+	}
+	return post("/v1/destroy", 5, time.Time{})
 }
 
 func checkPrivateWorkspace(ctx context.Context, runtime *runner.Docker, id string) error {
