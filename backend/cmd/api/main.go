@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"log"
 	"net"
 	"net/http"
@@ -47,6 +49,19 @@ func main() {
 	}
 	if err = catalog.Sync(context.Background(), db, cat); err != nil {
 		log.Fatalf("catalog sync failed: %v", err)
+	}
+	if encoded := os.Getenv("BODHA_PREVIEW_INVITE_SHA256"); encoded != "" {
+		hash, err := hex.DecodeString(encoded)
+		if !secure || len(hash) != sha256.Size || err != nil {
+			log.Fatal("BODHA_PREVIEW_INVITE_SHA256 requires production and a hex SHA-256 digest")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err = db.Exec(ctx, `INSERT INTO invitations(token_hash, expires_at)
+			VALUES ($1, now() + interval '24 hours') ON CONFLICT (token_hash) DO NOTHING`, hash)
+		cancel()
+		if err != nil {
+			log.Fatal("could not seed preview invitation")
+		}
 	}
 	s := httpapi.Server{DB: db, Catalog: cat, Origin: origin, Secure: secure}
 	if socket := os.Getenv("BODHA_RUNNER_SOCKET"); socket != "" {

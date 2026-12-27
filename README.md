@@ -38,6 +38,8 @@ Create a Render Blueprint from `render.yaml`. It configures the Go API, a dedica
 
 Import `web/` as the Vercel project root. Set `BODHA_API_ORIGIN` to the Render service’s HTTPS origin, then connect `bodha.vamsisethu.com` using the DNS record Vercel provides. The browser uses same-origin API routes so invite authentication and session cookies work through the frontend domain. This preview supports registration and learning paths. Running labs requires a separate dedicated rootless host and successful browser security verification.
 
+When the service has no shell, generate a random invite locally and set `BODHA_PREVIEW_INVITE_SHA256` on the API service to the hex SHA-256 digest of the invite, without a trailing newline. Share the original invite with the tester. The next API start creates the invitation for 24 hours. Restarts never reissue it or extend its expiry.
+
 ## Checks
 
 ```sh
