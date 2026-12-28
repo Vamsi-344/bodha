@@ -672,3 +672,23 @@ footer {
     display: none;
   }
 }
+
+.workspace-mentor {
+  margin-bottom: 1.25rem;
+  padding: 1rem;
+  border: 1px solid currentColor;
+  border-radius: 0.75rem;
+}
+.workspace-mentor form {
+  display: grid;
+  gap: 0.5rem;
+}
+.workspace-mentor textarea {
+  width: 100%;
+  min-height: 4.5rem;
+}
+
+.workspace-mentor .manifest-editor {
+  font-family: monospace;
+  min-height: 11rem;
+}

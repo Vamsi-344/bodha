@@ -187,3 +187,9 @@ func (c *Client) OpenTerminal(ctx context.Context, id string, generation int) (*
 	}
 	return conn, err
 }
+
+func (c *Client) ValidateSearch(ctx context.Context, in runner.AssessmentInput) ([]runner.Check, error) {
+	var checks []runner.Check
+	err := c.request(ctx, http.MethodPost, "/v1/validate", in, &checks)
+	return checks, err
+}

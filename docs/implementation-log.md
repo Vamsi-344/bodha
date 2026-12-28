@@ -155,3 +155,23 @@ Complete Day 1: implement strict YAML manifests and persistence, PostgreSQL migr
 - On a disposable iximiuz VM, a real rootless idle container was fenced and removed, and a simulated database outage closed the watchdog gate and removed another managed container. These tests aged database activity timestamps rather than waiting 10 minutes.
 - The private lab service implementation passed real provisioning, editor file access, terminal, reset and stop tests. A separate authenticated end-to-end HTTP/WebSocket client passed the same flow through the web proxy, API, worker and real runner on that VM. A test-only runner build was used; the normal runner remains fail-closed.
 - On retry, a real browser started a lab through the authenticated localhost tunnel, loaded `solution.py`, and connected the terminal. The test used a seeded learning path after browser path creation stalled. The disposable VM expired before browser save, execution, reconnect, reset, and stop could be verified. Learner admission remains disabled pending browser verification and the remaining security gates.
+
+### Day 2 continuation — fresh iximiuz host
+
+- Brought up a disposable Ubuntu 24.04 VM with rootless Docker, the pinned Python image, PostgreSQL, the independent reaper, the worker, and a private test runner. The runner's Unix-socket readiness endpoint returned 200. Direct checks passed for workspace isolation and revisions, PTY input and reconnect, generation fencing, reset, expiry, and destruction. The test command exited unsuccessfully because its separate private provisioning check returned 503.
+- Automatic approval review reached its usage limit before opening the authenticated browser tunnel. Browser save, execution, reconnect, reset, and stop remain unverified. The public preview still has lab execution disabled.
+
+### Day 2 browser verification and Day 3 Python assessment
+
+- Restored private tunnel access. Playwright against the actual iximiuz API, worker and rootless test runner passed signup, path creation, Python provisioning, Monaco save, saved-file execution in the terminal after reconnect, starter restoration on reset and stop. The verified session reached STOPPED in generation 2. The test used local browser assets and an authenticated loopback tunnel to the remote API.
+- Added six deterministic Python checks. The private runner checks the requested saved revision, executes the fixed exercise in the bounded sandbox and compares returned values outside it. Attempts and objective evidence are written in one transaction. A repeated check of the same saved revision returns the recorded attempt, and infrastructure errors produce no negative evidence. The path uses the latest assessment to display its current stage and recommendation.
+- The browser recorded a real failed and passed attempt and twelve objective evidence rows. The disposable PostgreSQL integration test passed migration up/down/reapply, cross-user rejection, duplicate-revision handling and infrastructure-error behavior. Hosted execution, the Go lab template and validator, and mastery across multiple challenges remain open.
+- Fixed local signup and terminal origin checks to accept both localhost and `127.0.0.1` on port 3000 in development. Verified signup through the repaired loopback proxy and confirmed the patched API rejects an unrelated origin.
+- The private preview now labels the available Python lab, saves edits before checking, restores active-lab drafts in the same tab, and reloads the assessment for the saved revision. Playwright verified draft and result restoration across refresh on iximiuz. PostgreSQL integration verified that another user cannot load the saved assessment.
+
+### Sarvam mentor work in progress
+
+- Added a lesson sidebar and an authenticated hint endpoint that checks path ownership and reserves a per-user and shared daily request quota before calling Sarvam. The endpoint sends the question and lesson text and is disabled without `SARVAM_API_KEY`. Go tests, frontend lint and TypeScript checks passed.
+- The quota migration, actual provider call, and browser flow have not been tested end to end. The Go lab remains unfinished. These changes are not deployed; the public site has no lab runner attached.
+- On iximiuz, the disposable PostgreSQL integration test now passes mentor quota migration up/down, lesson ownership, CSRF rejection, hint dispatch with a test provider, and per-user quota enforcement. This test does not make a Sarvam call.
+- Added and passed an iximiuz integration check that the shared daily mentor quota rejects further requests without consuming the learner's quota. The live provider and browser flow remain unverified.

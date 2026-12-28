@@ -48,10 +48,27 @@ func (c Client) request(ctx context.Context, path, contentType string, body io.R
 	return nil
 }
 func (c Client) Chat(ctx context.Context, question string) (string, error) {
+	return c.chat(ctx, "", question)
+}
+
+// Tutor sends the mentor's instructions separately from learner-provided text.
+func (c Client) Tutor(ctx context.Context, instruction, question string) (string, error) {
+	if len(instruction) == 0 || len(instruction) > 4000 {
+		return "", errors.New("invalid instruction")
+	}
+	return c.chat(ctx, instruction, question)
+}
+
+func (c Client) chat(ctx context.Context, instruction, question string) (string, error) {
 	if len(question) == 0 || len(question) > 8000 {
 		return "", errors.New("invalid question")
 	}
-	payload, _ := json.Marshal(map[string]any{"model": "sarvam-105b", "messages": []map[string]string{{"role": "user", "content": question}}, "reasoning_effort": "none", "max_tokens": 1024, "stream": false})
+	messages := []map[string]string{}
+	if instruction != "" {
+		messages = append(messages, map[string]string{"role": "system", "content": instruction})
+	}
+	messages = append(messages, map[string]string{"role": "user", "content": question})
+	payload, _ := json.Marshal(map[string]any{"model": "sarvam-105b", "messages": messages, "reasoning_effort": "none", "max_tokens": 1024, "stream": false})
 	var out struct {
 		Choices []struct {
 			Message struct {

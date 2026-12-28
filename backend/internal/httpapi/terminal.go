@@ -65,7 +65,7 @@ func (s *Server) terminalSocket(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if c.Request.Header.Get("Origin") != s.Origin {
+	if !s.allowsOrigin(c.Request.Header.Get("Origin")) {
 		fail(c, http.StatusForbidden, "ORIGIN", "Invalid origin")
 		return
 	}
@@ -79,7 +79,7 @@ func (s *Server) terminalSocket(c *gin.Context) {
 		fail(c, http.StatusUnauthorized, "UNAUTHENTICATED", "Sign in to continue")
 		return
 	}
-	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return r.Header.Get("Origin") == s.Origin }}
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return s.allowsOrigin(r.Header.Get("Origin")) }}
 	browser, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
 		return

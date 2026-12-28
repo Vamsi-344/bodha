@@ -6,28 +6,47 @@ import (
 	"errors"
 	"net/http"
 	"net/mail"
+	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"bodha/backend/internal/auth"
 	"bodha/backend/internal/catalog"
 	"bodha/backend/internal/lab"
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type Server struct {
-	DB        *pgxpool.Pool
-	Catalog   catalog.Catalog
-	Origin    string
-	Secure    bool
-	Terminal  TerminalGateway
-	Workspace WorkspaceGateway
-	mu        sync.Mutex
-	attempts  map[string][]time.Time
+	DB         *pgxpool.Pool
+	Catalog    catalog.Catalog
+	Origin     string
+	Secure     bool
+	Terminal   TerminalGateway
+	Workspace  WorkspaceGateway
+	Assessment AssessmentGateway
+	Mentor     MentorGateway
+	mu         sync.Mutex
+	attempts   map[string][]time.Time
 }
 type account struct{ ID, Email, Language string }
+
+type pathAssessment struct {
+	Stage          string `json:"stage"`
+	Recommendation string `json:"recommendation"`
+}
+
+func (s *Server) allowsOrigin(origin string) bool {
+	if origin == s.Origin {
+		return true
+	}
+	const hostname = "http://localhost:3000"
+	const address = "http://127.0.0.1:3000"
+	return !s.Secure && ((s.Origin == hostname && origin == address) || (s.Origin == address && origin == hostname))
+}
 
 func (s *Server) Router() *gin.Engine {
 	r := gin.New()
@@ -43,7 +62,7 @@ func (s *Server) Router() *gin.Engine {
 		}
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 		c.Header("Cache-Control", "no-store")
-		if c.Request.Method != "GET" && c.Request.Header.Get("Origin") != s.Origin {
+		if c.Request.Method != "GET" && !s.allowsOrigin(c.Request.Header.Get("Origin")) {
 			fail(c, 403, "ORIGIN", "Invalid origin")
 			return
 		}
@@ -68,6 +87,8 @@ func (s *Server) Router() *gin.Engine {
 	v.GET("/paths", s.listPaths)
 	v.POST("/paths", s.createPath)
 	v.GET("/paths/:id", s.getPath)
+	v.POST("/paths/:id/lessons/:slug/read", s.markLessonRead)
+	v.POST("/paths/:id/lessons/k8s-configmap/check", s.checkConfigMap)
 	v.POST("/labs", s.createLab)
 	v.GET("/labs/:id", s.getLab)
 	v.POST("/labs/:id/reset", s.resetLab)
@@ -77,6 +98,10 @@ func (s *Server) Router() *gin.Engine {
 	v.GET("/labs/:id/terminal", s.terminalSocket)
 	v.GET("/labs/:id/files/:path", s.readLabFile)
 	v.PUT("/labs/:id/files/:path", s.writeLabFile)
+	v.POST("/labs/:id/validate", s.validateLab)
+	v.GET("/labs/:id/assessment", s.getLabAssessment)
+	v.GET("/attempts/:id", s.getAttempt)
+	v.POST("/mentor/hint", s.mentorHint)
 	return r
 }
 
@@ -367,7 +392,7 @@ type pathInput struct {
 	Answers  map[string]string `json:"diagnosticAnswers"`
 }
 
-var diagnostic = map[string]map[string]string{"dsa": {"dsa-1": "sorted", "dsa-2": "empty", "dsa-3": "halve"}, "go": {"go-1": "400", "go-2": "201", "go-3": "json"}}
+var diagnostic = map[string]map[string]string{"dsa": {"dsa-1": "sorted", "dsa-2": "empty", "dsa-3": "halve"}, "go": {"go-1": "400", "go-2": "201", "go-3": "json"}, "k8s": {"k8s-1": "pod", "k8s-2": "configmap", "k8s-3": "traffic"}}
 
 func validatePath(in pathInput) error {
 	if _, ok := diagnostic[in.Domain]; !ok {
@@ -384,7 +409,13 @@ func validatePath(in pathInput) error {
 	return nil
 }
 
-// plan includes a curated review when the diagnostic contains a wrong answer.
+// plan prioritizes goal matches while preserving prerequisite order.
+func roadmapWords(text string) []string {
+	return strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsNumber(r)
+	})
+}
+
 func plan(challenges []catalog.Challenge, in pathInput) []catalog.Challenge {
 	needsReview := false
 	for id, answer := range in.Answers {
@@ -413,7 +444,33 @@ func plan(challenges []catalog.Challenge, in pathInput) []catalog.Challenge {
 		}
 		selected = append(selected, ch)
 	}
-	for _, ch := range challenges {
+	goal := map[string]bool{}
+	for _, word := range roadmapWords(in.Goal) {
+		if len(word) >= 4 {
+			goal[word] = true
+		}
+	}
+	priority := map[string]int{}
+	for _, ch := range eligible {
+		for _, word := range roadmapWords(ch.Title) {
+			if goal[word] {
+				priority[ch.ID] += 3
+			}
+		}
+		for _, word := range roadmapWords(ch.Lesson) {
+			if goal[word] {
+				priority[ch.ID]++
+			}
+		}
+	}
+	ranked := append([]catalog.Challenge(nil), challenges...)
+	sort.SliceStable(ranked, func(i, j int) bool {
+		if ranked[i].DiagnosticReview != ranked[j].DiagnosticReview {
+			return ranked[i].DiagnosticReview
+		}
+		return priority[ranked[i].ID] > priority[ranked[j].ID]
+	})
+	for _, ch := range ranked {
 		if _, ok := eligible[ch.ID]; ok {
 			appendPrerequisites(ch)
 		}
@@ -504,16 +561,25 @@ func (s *Server) getPath(c *gin.Context) {
 		fail(c, 404, "NOT_FOUND", "Path not found")
 		return
 	}
-	rows, e := s.DB.Query(c, "SELECT cv.document FROM path_items p LEFT JOIN catalog_versions cv ON cv.kind=p.challenge_kind AND cv.slug=p.challenge_slug AND cv.version=p.challenge_version WHERE p.path_id=$1 ORDER BY p.position", id)
+	rows, e := s.DB.Query(c, `SELECT cv.document, p.read_at IS NOT NULL,
+	 (SELECT count(*) FROM validation_attempts a JOIN lab_sessions l ON l.id=a.lab_session_id
+	  WHERE l.path_id=p.path_id AND l.challenge_slug=p.challenge_slug AND l.challenge_version=p.challenge_version),
+	 p.practice_at IS NOT NULL OR EXISTS(SELECT 1 FROM validation_attempts a JOIN lab_sessions l ON l.id=a.lab_session_id
+	  WHERE l.path_id=p.path_id AND l.challenge_slug=p.challenge_slug AND l.challenge_version=p.challenge_version AND a.status='passed')
+	 FROM path_items p LEFT JOIN catalog_versions cv ON cv.kind=p.challenge_kind AND cv.slug=p.challenge_slug AND cv.version=p.challenge_version WHERE p.path_id=$1 ORDER BY p.position`, id)
 	if e != nil {
 		fail(c, 503, "DATABASE_UNAVAILABLE", "Could not load path")
 		return
 	}
 	defer rows.Close()
 	items := []gin.H{}
+	read, demonstrated := 0, 0
+	next := ""
 	for rows.Next() {
 		var raw []byte
-		if rows.Scan(&raw) != nil {
+		var wasRead, passed bool
+		var attempts int
+		if rows.Scan(&raw, &wasRead, &attempts, &passed) != nil {
 			fail(c, 503, "DATABASE_UNAVAILABLE", "Could not load path")
 			return
 		}
@@ -522,7 +588,16 @@ func (s *Server) getPath(c *gin.Context) {
 			fail(c, 503, "INVALID_CATALOG", "Could not load path")
 			return
 		}
-		items = append(items, gin.H{"id": ch.ID, "version": ch.Version, "title": ch.Title, "lesson": ch.Lesson})
+		if wasRead {
+			read++
+		}
+		if passed {
+			demonstrated++
+		}
+		if next == "" && !passed && (!wasRead || ch.ID == "k8s-configmap" || ch.ID == "dsa-binary-search" && s.Workspace != nil && s.Assessment != nil) {
+			next = ch.ID
+		}
+		items = append(items, gin.H{"id": ch.ID, "version": ch.Version, "title": ch.Title, "lesson": ch.Lesson, "read": wasRead, "attempts": attempts, "passed": passed})
 	}
 	if rows.Err() != nil {
 		fail(c, 503, "DATABASE_UNAVAILABLE", "Could not load path")
@@ -533,5 +608,16 @@ func (s *Server) getPath(c *gin.Context) {
 		fail(c, 503, "DATABASE_UNAVAILABLE", "Could not load diagnostic")
 		return
 	}
-	c.JSON(200, gin.H{"id": id, "domain": domain, "goal": goal, "level": level, "minutesPerDay": minutes, "language": language, "items": items, "diagnosticReview": needsReview})
+	var latest *pathAssessment
+	var stage, recommendation string
+	err := s.DB.QueryRow(c, `SELECT CASE a.status WHEN 'passed' THEN 'demonstrated' ELSE 'developing' END, a.recommendation
+	 FROM validation_attempts a JOIN lab_sessions l ON l.id=a.lab_session_id
+	 WHERE l.path_id=$1 AND a.user_id=$2 ORDER BY a.finished_at DESC, a.id DESC LIMIT 1`, id, a.ID).Scan(&stage, &recommendation)
+	if err == nil {
+		latest = &pathAssessment{Stage: stage, Recommendation: recommendation}
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		fail(c, 503, "DATABASE_UNAVAILABLE", "Could not load assessment progress")
+		return
+	}
+	c.JSON(200, gin.H{"id": id, "domain": domain, "goal": goal, "level": level, "minutesPerDay": minutes, "language": language, "items": items, "diagnosticReview": needsReview, "assessment": latest, "progress": gin.H{"read": read, "demonstrated": demonstrated, "total": len(items), "next": next}, "pythonLab": s.Terminal != nil && s.Workspace != nil})
 }

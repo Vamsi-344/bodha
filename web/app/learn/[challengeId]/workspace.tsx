@@ -3,9 +3,11 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import LabPanel from "./lab-panel";
+import Mentor from "./mentor";
+import ConfigMapPractice from "./configmap";
 
-type Lesson = { id: string; title: string; lesson: string };
-type Path = { id: string; goal: string; items: Lesson[] };
+type Lesson = { id: string; title: string; lesson: string; read?: boolean };
+type Path = { id: string; goal: string; items: Lesson[]; pythonLab?: boolean };
 type View =
   | { type: "loading" }
   | { type: "error"; message: string }
@@ -19,6 +21,29 @@ export default function Workspace({
   pathId: string;
 }) {
   const [view, setView] = useState<View>({ type: "loading" });
+  const [reading, setReading] = useState(false);
+  const [readError, setReadError] = useState("");
+  async function markRead() {
+    setReading(true);
+    setReadError("");
+    try {
+      const session = await fetch("/api/v1/me");
+      if (!session.ok) throw new Error();
+      const { csrfToken } = await session.json();
+      const response = await fetch(`/api/v1/paths/${encodeURIComponent(pathId)}/lessons/${encodeURIComponent(challengeId)}/read`, {
+        method: "POST", headers: { "X-CSRF-Token": csrfToken },
+      });
+      if (!response.ok) throw new Error();
+      setView((current) => current.type === "ready" && current.path.id === pathId
+        ? { ...current, path: { ...current.path, items: current.path.items.map((item) => item.id === challengeId ? { ...item, read: true } : item) } }
+        : current);
+    } catch {
+      setReadError("Could not save your progress. Try again.");
+    } finally {
+      setReading(false);
+    }
+  }
+
   useEffect(() => {
     const controller = new AbortController();
     async function load() {
@@ -123,6 +148,10 @@ export default function Workspace({
             <h1>{current.title}</h1>
             <p className="lesson-copy">{current.lesson}</p>
             <div className="workspace-next">
+              <button type="button" disabled={reading || current.read} onClick={markRead}>
+                {current.read ? "Marked as read" : reading ? "Saving…" : "Mark as read"}
+              </button>
+              {readError && <p role="alert">{readError}</p>}
               {next ? (
                 <Link
                   className="primary"
@@ -137,7 +166,14 @@ export default function Workspace({
               )}
             </div>
           </article>
-          <LabPanel key={`${pathId}:${challengeId}`} pathId={pathId} challengeId={challengeId} />
+          <aside>
+            <Mentor key={`mentor:${pathId}:${challengeId}`} pathId={pathId} challengeId={challengeId} />
+            {challengeId === "k8s-configmap" ? (
+              <ConfigMapPractice key={pathId} pathId={pathId} />
+            ) : (
+              <LabPanel key={`${pathId}:${challengeId}`} pathId={pathId} challengeId={challengeId} pythonLab={view.path.pythonLab === true} />
+            )}
+          </aside>
         </main>
       )}
     </div>

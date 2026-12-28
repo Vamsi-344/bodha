@@ -55,6 +55,28 @@ func (w *testWorkspaceGateway) WriteFile(_ context.Context, _ string, _ int, _, 
 	return w.current(), nil
 }
 
+type testAssessmentGateway struct {
+	err    error
+	passed bool
+	calls  int
+}
+
+func (g *testAssessmentGateway) ValidateSearch(context.Context, runner.AssessmentInput) ([]runner.Check, error) {
+	g.calls++
+	return []runner.Check{
+		{ID: "middle", Passed: g.passed}, {ID: "empty", Passed: true},
+		{ID: "single", Passed: true}, {ID: "first", Passed: true},
+		{ID: "last", Passed: true}, {ID: "absent", Passed: true},
+	}, g.err
+}
+
+type testMentor struct{ calls int }
+
+func (m *testMentor) Tutor(_ context.Context, _, _ string) (string, error) {
+	m.calls++
+	return "Think about the boundary.", nil
+}
+
 type testTerminalGateway struct {
 	url   string
 	opens atomic.Int32
@@ -167,6 +189,32 @@ func TestIntegration(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	assessmentUp, e := os.ReadFile("../../migrations/006_assessment.up.sql")
+	if e != nil {
+		t.Fatal(e)
+	}
+	assessmentDown, e := os.ReadFile("../../migrations/006_assessment.down.sql")
+	if e != nil {
+		t.Fatal(e)
+	}
+	roadmapUp, e := os.ReadFile("../../migrations/008_roadmap_progress.up.sql")
+	if e != nil {
+		t.Fatal(e)
+	}
+	mentorUp, e := os.ReadFile("../../migrations/007_mentor_quota.up.sql")
+	if e != nil {
+		t.Fatal(e)
+	}
+	mentorDown, e := os.ReadFile("../../migrations/007_mentor_quota.down.sql")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = db.Exec(ctx, string(mentorDown)); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = db.Exec(ctx, string(assessmentDown)); e != nil {
+		t.Fatal(e)
+	}
 	if _, e = db.Exec(ctx, string(ownerDown)); e != nil {
 		t.Fatal(e)
 	}
@@ -197,8 +245,35 @@ func TestIntegration(t *testing.T) {
 	if _, e = db.Exec(ctx, string(ownerUp)); e != nil {
 		t.Fatal(e)
 	}
+	if _, e = db.Exec(ctx, string(assessmentUp)); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = db.Exec(ctx, string(assessmentDown)); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = db.Exec(ctx, string(assessmentUp)); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = db.Exec(ctx, string(mentorUp)); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = db.Exec(ctx, string(mentorDown)); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = db.Exec(ctx, string(mentorUp)); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = db.Exec(ctx, string(roadmapUp)); e != nil {
+		t.Fatal(e)
+	}
 	t.Cleanup(func() {
 		defer db.Close()
+		if _, err := db.Exec(ctx, string(mentorDown)); err != nil {
+			t.Error(err)
+		}
+		if _, err := db.Exec(ctx, string(assessmentDown)); err != nil {
+			t.Error(err)
+		}
 		if _, err := db.Exec(ctx, string(ownerDown)); err != nil {
 			t.Error(err)
 		}
@@ -253,7 +328,9 @@ func TestIntegration(t *testing.T) {
 	t.Cleanup(upstream.Close)
 	gateway := &testTerminalGateway{url: "ws" + strings.TrimPrefix(upstream.URL, "http")}
 	workspace := &testWorkspaceGateway{content: "initial"}
-	router := (&Server{DB: db, Catalog: cat, Origin: "http://localhost:3000", Terminal: gateway, Workspace: workspace}).Router()
+	evaluator := &testAssessmentGateway{}
+	mentor := &testMentor{}
+	router := (&Server{DB: db, Catalog: cat, Origin: "http://localhost:3000", Terminal: gateway, Workspace: workspace, Assessment: evaluator, Mentor: mentor}).Router()
 	request := func(method, path string, body any, cookies []*http.Cookie, csrf, origin string) *httptest.ResponseRecorder {
 		var b bytes.Buffer
 		if body != nil {
@@ -318,6 +395,52 @@ func TestIntegration(t *testing.T) {
 		ID string `json:"id"`
 	}
 	json.Unmarshal(w.Body.Bytes(), &path)
+	k8sBody := map[string]any{"domain": "k8s", "goal": "Configure a workload", "level": "beginner", "minutesPerDay": 20, "language": "en-IN", "diagnosticAnswers": map[string]string{"k8s-1": "pod", "k8s-2": "configmap", "k8s-3": "traffic"}}
+	w = request("POST", "/api/v1/paths", k8sBody, owner, csrf, "http://localhost:3000")
+	var k8sPath struct{ ID string }
+	if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &k8sPath) != nil || k8sPath.ID == "" {
+		t.Fatalf("k8s path: %d %s", w.Code, w.Body)
+	}
+	lessonURL := "/api/v1/paths/" + k8sPath.ID + "/lessons/k8s-configmap"
+	if w = request("POST", lessonURL+"/read", nil, owner, csrf, "http://localhost:3000"); w.Code != 204 {
+		t.Fatalf("mark read: %d %s", w.Code, w.Body)
+	}
+	manifest := map[string]string{"manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app-config\ndata:\n  APP_MESSAGE: hello\n"}
+	if w = request("POST", lessonURL+"/check", manifest, other, otherCSRF, "http://localhost:3000"); w.Code != 404 {
+		t.Fatalf("foreign manifest check: %d", w.Code)
+	}
+	if w = request("POST", lessonURL+"/check", manifest, owner, csrf, "http://localhost:3000"); w.Code != 200 || !strings.Contains(w.Body.String(), `"passed":true`) {
+		t.Fatalf("manifest check: %d %s", w.Code, w.Body)
+	}
+	if w = request("GET", "/api/v1/paths/"+k8sPath.ID, nil, owner, "", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"demonstrated":1`) || !strings.Contains(w.Body.String(), `"next":"k8s-readiness"`) {
+		t.Fatalf("roadmap progress: %d %s", w.Code, w.Body)
+	}
+	mentorBody := map[string]string{"pathId": path.ID, "challengeId": "dsa-binary-search", "question": "How should I handle the boundaries?"}
+	if w = request("POST", "/api/v1/mentor/hint", mentorBody, other, otherCSRF, "http://localhost:3000"); w.Code != 404 || mentor.calls != 0 {
+		t.Fatalf("cross-user mentor access: %d calls=%d", w.Code, mentor.calls)
+	}
+	if w = request("POST", "/api/v1/mentor/hint", mentorBody, owner, "wrong", "http://localhost:3000"); w.Code != 403 || mentor.calls != 0 {
+		t.Fatalf("mentor csrf: %d calls=%d", w.Code, mentor.calls)
+	}
+	if w = request("POST", "/api/v1/mentor/hint", mentorBody, owner, csrf, "http://localhost:3000"); w.Code != 200 || mentor.calls != 1 {
+		t.Fatalf("mentor hint: %d %s", w.Code, w.Body)
+	}
+	if _, e = db.Exec(ctx, "UPDATE mentor_daily_usage SET requests=20"); e != nil {
+		t.Fatal(e)
+	}
+	if w = request("POST", "/api/v1/mentor/hint", mentorBody, owner, csrf, "http://localhost:3000"); w.Code != 429 || mentor.calls != 1 {
+		t.Fatalf("mentor daily limit: %d calls=%d", w.Code, mentor.calls)
+	}
+	if _, e = db.Exec(ctx, "UPDATE mentor_daily_usage SET requests=1; UPDATE mentor_global_usage SET requests=100"); e != nil {
+		t.Fatal(e)
+	}
+	if w = request("POST", "/api/v1/mentor/hint", mentorBody, owner, csrf, "http://localhost:3000"); w.Code != 429 || mentor.calls != 1 {
+		t.Fatalf("mentor global limit: %d calls=%d", w.Code, mentor.calls)
+	}
+	var dailyRequests int
+	if e = db.QueryRow(ctx, "SELECT requests FROM mentor_daily_usage").Scan(&dailyRequests); e != nil || dailyRequests != 1 {
+		t.Fatalf("global rejection must not consume user quota: requests=%d err=%v", dailyRequests, e)
+	}
 	if w = request("GET", "/api/v1/paths/"+path.ID, nil, other, "", ""); w.Code != 404 {
 		t.Fatalf("cross-owner read: %d", w.Code)
 	}
@@ -642,6 +765,55 @@ func TestIntegration(t *testing.T) {
 	var file runner.WorkspaceFile
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &file) != nil || file.Content != "initial" {
 		t.Fatalf("workspace read: %d %s", w.Code, w.Body)
+	}
+	validatePath := "/api/v1/labs/" + session3.ID + "/validate"
+	validation := map[string]string{"workspaceRevision": file.Revision}
+	evaluator.err = runner.ErrAssessment
+	if w = request("POST", validatePath, validation, owner, csrf, "http://localhost:3000"); w.Code != 503 {
+		t.Fatalf("assessment infrastructure error: %d %s", w.Code, w.Body)
+	}
+	if w = request("POST", validatePath, validation, other, otherCSRF, "http://localhost:3000"); w.Code != 503 || evaluator.calls != 1 {
+		t.Fatalf("cross-user assessment reached the runner: %d, %d calls", w.Code, evaluator.calls)
+	}
+	evaluator.err = nil
+	w = request("POST", validatePath, validation, owner, csrf, "http://localhost:3000")
+	var failed attempt
+	if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &failed) != nil || failed.Status != "failed" {
+		t.Fatalf("failed assessment: %d %s", w.Code, w.Body)
+	}
+	var attempts, evidence int
+	err = db.QueryRow(ctx, "SELECT (SELECT count(*) FROM validation_attempts),(SELECT count(*) FROM mastery_evidence)").Scan(&attempts, &evidence)
+	if err != nil || attempts != 1 || evidence != 6 {
+		t.Fatalf("expected one recorded attempt and six evidence rows: %d %d %v", attempts, evidence, err)
+	}
+	evaluator.passed = true
+	if w = request("POST", validatePath, validation, owner, csrf, "http://localhost:3000"); w.Code != 200 || evaluator.calls != 2 {
+		t.Fatalf("same revision should return the recorded attempt: %d %s", w.Code, w.Body)
+	}
+	if w = request("GET", "/api/v1/attempts/"+failed.ID, nil, other, "", ""); w.Code != 404 {
+		t.Fatalf("cross-user attempt read: %d", w.Code)
+	}
+	savedAssessment := "/api/v1/labs/" + session3.ID + "/assessment?revision=" + file.Revision
+	if w = request("GET", savedAssessment, nil, other, "", ""); w.Code != 404 {
+		t.Fatalf("cross-user lab assessment read: %d", w.Code)
+	}
+	w = request("GET", savedAssessment, nil, owner, "", "")
+	var restored attempt
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &restored) != nil || restored.ID != failed.ID {
+		t.Fatalf("restore saved assessment: %d %s", w.Code, w.Body)
+	}
+	validation["workspaceRevision"] = strings.Repeat("a", 64)
+	w = request("POST", validatePath, validation, owner, csrf, "http://localhost:3000")
+	var passed attempt
+	if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &passed) != nil || passed.Status != "passed" {
+		t.Fatalf("passing assessment: %d %s", w.Code, w.Body)
+	}
+	w = request("GET", "/api/v1/paths/"+path.ID, nil, owner, "", "")
+	var progress struct {
+		Assessment pathAssessment `json:"assessment"`
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &progress) != nil || progress.Assessment.Stage != "demonstrated" || progress.Assessment.Recommendation != passed.Recommendation {
+		t.Fatalf("path assessment: %d %s", w.Code, w.Body)
 	}
 	if w = request("PUT", filePath, map[string]string{"content": "changed", "revision": file.Revision}, owner, "wrong", "http://localhost:3000"); w.Code != 403 {
 		t.Fatalf("workspace write without CSRF: %d", w.Code)

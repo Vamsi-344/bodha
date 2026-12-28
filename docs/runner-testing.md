@@ -1,6 +1,6 @@
 # Testing the experimental runner
 
-The runner is not enabled for learners. Its normal Unix-socket service returns 503 for readiness and provisioning. A separate private service implementation and database-aware idle watchdog have passed scoped host tests, but the complete browser-to-real-runner lifecycle and remaining security gates are not yet verified. Do not connect it to a public service or use a machine with sensitive data.
+The public preview has lab execution disabled. The normal runner's Unix-socket service returns 503 for readiness and provisioning. The private lab service and database-aware idle watchdog were exercised on a disposable host with a test-only build. Do not connect that build to a public service or use a machine with sensitive data.
 
 Use only an authorized, disposable Linux VM. The recorded test used Ubuntu 24.04, a dedicated non-sudo user with no access to the rootful Docker socket, rootless Docker, cgroup v2 with the `cpu`, `memory` and `pids` controllers delegated, and sufficient disk and memory. See the [Docker rootless documentation](https://docs.docker.com/engine/security/rootless/) for setup and verify those conditions on the actual host; merely installing Docker does not prove that limits are enforced.
 
@@ -34,3 +34,9 @@ When upgrading from the earlier experimental runtime-directory fences, stop ever
 ## Database cleanup worker
 
 `cd backend && go run ./cmd/labworker` starts the experimental worker. Set `DATABASE_URL` and an absolute `BODHA_RUNNER_SOCKET` for the private runner socket; run it as an account authorized to access that socket. The worker queues expired sessions, leases STOP jobs, calls the private destroy endpoint, and marks sessions expired only after successful cleanup. For a RESET job it destroys the old generation before atomically queuing a new generation for provisioning. The worker will lease provisioning work only if the runner's readiness endpoint returns 200; the current endpoint deliberately returns 503. On a provisioning retry it destroys and fences the old generation before atomically queuing a new one. Browser access remains disabled.
+
+## Browser lifecycle test
+
+On a disposable host, use the test-only runner build with the private `runner.LabHandler`, the migration-backed API, the worker and the independent reaper. Apply all migrations. Configure the API with `APP_ENV=development` and `APP_ORIGIN=http://127.0.0.1:3000`. Tunnel the API to a local loopback port and set `BODHA_API_ORIGIN` to that tunneled origin when starting the web app. Keep the web app on `127.0.0.1:3000`.
+
+After installing the browser with `npx playwright install chromium` in `web/`, put a fresh disposable invite in `BODHA_LAB_TEST_INVITE` and run `BODHA_LAB_TEST_ORIGIN=http://127.0.0.1:3000 npx playwright test`. If using locally installed Chrome, set `BODHA_LAB_TEST_BROWSER_CHANNEL=chrome`. The test consumes the invite and resets and stops the lab it starts. It asserts a real failing revision, a passing saved revision, editor-to-PTY output after reconnect, starter restoration after reset, and terminal lab state after stop.

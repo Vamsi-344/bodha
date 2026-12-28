@@ -50,7 +50,7 @@ func (c Catalog) Validate() error {
 	}
 	byID := make(map[string]Challenge, len(c.Challenges))
 	for _, ch := range c.Challenges {
-		if !slug.MatchString(ch.ID) || ch.Version < 1 || (ch.Domain != "dsa" && ch.Domain != "go") || ch.Title == "" || ch.Lesson == "" {
+		if !slug.MatchString(ch.ID) || ch.Version < 1 || (ch.Domain != "dsa" && ch.Domain != "go" && ch.Domain != "k8s") || ch.Title == "" || ch.Lesson == "" {
 			return fmt.Errorf("invalid challenge %q", ch.ID)
 		}
 		if _, ok := byID[ch.ID]; ok {

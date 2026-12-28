@@ -62,3 +62,59 @@ challenges:
       before writing a JSON body and keep the error shape consistent. Test both the
       response code and the body rather than relying on console output.
     prerequisites: [go-validation]
+  - id: k8s-foundations
+    version: 1
+    domain: k8s
+    title: Read Kubernetes workload state
+    lesson: >-
+      A Pod runs one or more containers. A Deployment declares the desired number
+      of replicas and reconciles changes through ReplicaSets. Compare a workload's
+      desired state with its reported state before choosing a troubleshooting step.
+    prerequisites: []
+    diagnosticReview: true
+  - id: k8s-configmap
+    version: 1
+    domain: k8s
+    title: Configure a workload with a ConfigMap
+    lesson: >-
+      Use a ConfigMap for application configuration such as a display message.
+      Create the ConfigMap and reference its name and key from a workload. A value
+      injected as an environment variable is read when the container starts, so a
+      running container needs a restart to pick up a change.
+    prerequisites: []
+  - id: k8s-readiness
+    version: 1
+    domain: k8s
+    title: Trace a failing readiness probe
+    lesson: >-
+      A readiness probe controls whether a Pod can receive traffic. Compare the
+      configured path and port with what the application actually serves. Check
+      workload events and endpoint readiness before changing the probe timing.
+    prerequisites: [k8s-configmap]
+  - id: k8s-rollouts
+    version: 1
+    domain: k8s
+    title: Diagnose a stalled Deployment rollout
+    lesson: >-
+      Compare the Deployment's updated and available replicas. Inspect events for
+      scheduling errors, image pull failures, or probes that never become ready.
+      Identify the failing revision before deciding whether to roll back.
+    prerequisites: []
+  - id: dsa-complexity
+    version: 1
+    domain: dsa
+    title: Compare linear and logarithmic search
+    lesson: >-
+      Count how many candidates remain after each iteration. Linear search
+      eliminates one candidate per comparison. Binary search can discard half of
+      the remaining candidates when the input is sorted.
+    prerequisites: []
+  - id: go-handler-tests
+    version: 1
+    domain: go
+    title: Test HTTP handlers with request fixtures
+    lesson: >-
+      Keep protocol behavior observable. Construct a request, call the handler,
+      and compare the response status and body. Include valid input, malformed
+      input, and a boundary case in a table of fixtures.
+    prerequisites: []

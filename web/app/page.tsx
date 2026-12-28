@@ -4,7 +4,8 @@ import { FormEvent, useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 
 type User = { email: string; csrfToken: string };
-type Challenge = { id: string; domain: string; title: string; lesson: string };
+type Challenge = { id: string; domain: string; title: string; lesson: string; read?: boolean; attempts?: number; passed?: boolean };
+const domainLabels: Record<string, string> = { dsa: "Data Structures & Algorithms", go: "Go Backend", k8s: "Kubernetes" };
 type Path = {
   id: string;
   domain: string;
@@ -13,7 +14,10 @@ type Path = {
   minutesPerDay: number;
   language: string;
   diagnosticReview?: boolean;
+  pythonLab?: boolean;
+  assessment?: { stage: "developing" | "demonstrated"; recommendation: string };
   items?: Challenge[];
+  progress?: {read: number; demonstrated: number; total: number; next?: string};
 };
 const questions: Record<
   string,
@@ -45,6 +49,11 @@ const questions: Record<
       ],
     },
   ],
+  k8s: [
+    { id: "k8s-1", text: "What runs one or more containers in Kubernetes?", options: [["pod", "Pod"], ["service", "Service"]] },
+    { id: "k8s-2", text: "Where can an app read non-sensitive configuration?", options: [["configmap", "ConfigMap"], ["replicaset", "ReplicaSet"]] },
+    { id: "k8s-3", text: "What does readiness control?", options: [["traffic", "Whether the Pod can receive traffic"], ["restart", "Whether the container is restarted"]] },
+  ],
   go: [
     {
       id: "go-1",
@@ -74,6 +83,7 @@ const questions: Record<
 };
 async function api<T>(url: string, options?: RequestInit): Promise<T> {
   const response = await fetch(`/api/v1${url}`, {
+    signal: AbortSignal.timeout(60_000),
     ...options,
     headers: {
       ...(options?.body ? { "Content-Type": "application/json" } : {}),
@@ -99,8 +109,8 @@ export default function Home() {
     [register, setRegister] = useState(true),
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
-  const [domain, setDomain] = useState("dsa"),
-    [answers, setAnswers] = useState<Record<string, string>>({});
+  const [domain, setDomain] = useState("dsa");
+  const [pathError, setPathError] = useState("");
   const refresh = useCallback(async () => {
     const [me, cs] = await Promise.all([
       api<User>("/me").catch(() => null),
@@ -154,27 +164,47 @@ export default function Home() {
   }
   async function createPath(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (!user) return;
+    if (!user || busy) return;
+    setPathError("");
+    const form = new FormData(e.currentTarget);
+    const goal = String(form.get("goal") ?? "").trim();
+    const minutesPerDay = Number(form.get("minutesPerDay"));
+    const diagnosticAnswers = Object.fromEntries(questions[domain].map(({ id }) => [id, form.get(id)]));
+    if (goal.length < 3 || goal.length > 500) {
+      setPathError("Enter a learning goal between 3 and 500 characters.");
+      return;
+    }
+    if (!Number.isInteger(minutesPerDay) || minutesPerDay < 5 || minutesPerDay > 240) {
+      setPathError("Enter a whole number of minutes between 5 and 240.");
+      return;
+    }
+    if (Object.values(diagnosticAnswers).some((answer) => !answer)) {
+      setPathError("Choose an answer for each of the three diagnostic questions.");
+      return;
+    }
     setBusy(true);
     setError("");
-    const form = new FormData(e.currentTarget);
     try {
       const result = await api<{ id: string }>("/paths", {
         method: "POST",
         headers: { "X-CSRF-Token": user.csrfToken },
         body: JSON.stringify({
           domain,
-          goal: form.get("goal"),
+          goal,
           level: form.get("level"),
-          minutesPerDay: Number(form.get("minutesPerDay")),
+          minutesPerDay,
           language: form.get("language"),
-          diagnosticAnswers: answers,
+          diagnosticAnswers,
         }),
       });
-      await refresh();
-      await openPath(result.id);
+      const path: Path = { id: result.id, domain, goal, minutesPerDay, level: String(form.get("level")), language: String(form.get("language")) };
+      setPaths((saved) => [path, ...saved]);
+      if (!(await openPath(path.id))) {
+        setError("Your path was saved. Open it from Your learning to try again.");
+        setScreen("home");
+      }
     } catch (err) {
-      setError((err as Error).message);
+      setPathError((err as Error).message);
     } finally {
       setBusy(false);
     }
@@ -184,8 +214,10 @@ export default function Home() {
       setError("");
       setSelected(await api<Path>(`/paths/${id}`));
       setScreen("path");
+      return true;
     } catch (err) {
       setError((err as Error).message);
+      return false;
     }
   }
   async function logout() {
@@ -305,20 +337,20 @@ export default function Home() {
               Choose a focus and we’ll put the available lessons in order. Your
               diagnostic is a starting point, not a grade.
             </p>
-            <form onSubmit={createPath} className="form-stack">
+            <form onSubmit={createPath} onChange={() => setPathError("")} className="form-stack" noValidate>
               <label>
                 Learning focus
                 <select
                   value={domain}
                   onChange={(e) => {
                     setDomain(e.target.value);
-                    setAnswers({});
                   }}
                 >
                   <option value="dsa">
                     Data structures & algorithms · Python
                   </option>
                   <option value="go">Backend engineering · Go</option>
+                  <option value="k8s">Kubernetes · Workload operations</option>
                 </select>
               </label>
               <label>
@@ -374,10 +406,6 @@ export default function Home() {
                           type="radio"
                           name={q.id}
                           value={value}
-                          checked={answers[q.id] === value}
-                          onChange={() =>
-                            setAnswers({ ...answers, [q.id]: value })
-                          }
                         />
                         {label}
                       </label>
@@ -385,6 +413,7 @@ export default function Home() {
                   </fieldset>
                 ))}
               </div>
+              {pathError && <p className="notice error" role="alert">{pathError}</p>}
               <button className="primary" disabled={busy}>
                 {busy ? "Creating path…" : "Create my path"}
               </button>
@@ -398,9 +427,7 @@ export default function Home() {
             <div className="section-heading">
               <div>
                 <p className="overline">
-                  {selected.domain === "dsa"
-                    ? "DATA STRUCTURES & ALGORITHMS"
-                    : "GO BACKEND"}
+                  {domainLabels[selected.domain]}
                 </p>
                 <h1>{selected.goal}</h1>
                 <p className="lead">
@@ -414,6 +441,13 @@ export default function Home() {
                 ? "Your diagnostic suggested a short review, so your path starts with the foundations."
                 : "Your diagnostic points to starting with the core lessons."}
             </p>
+            {selected.progress && (
+              <section aria-label="Roadmap progress" className="path-note">
+                <p>{selected.progress.read} of {selected.progress.total} lessons read · {selected.progress.demonstrated} skills demonstrated</p>
+                <progress aria-label="Lessons read" value={selected.progress.read} max={Math.max(1, selected.progress.total)} />
+                {selected.progress.next && <p><Link className="lesson-link" href={`/learn/${encodeURIComponent(selected.progress.next)}?path=${encodeURIComponent(selected.id)}`}>Continue roadmap →</Link></p>}
+              </section>
+            )}
             <div className="path-list">
               {selected.items?.map((item, i) => (
                 <article className="lesson-row" key={item.id}>
@@ -427,17 +461,19 @@ export default function Home() {
                       className="lesson-link"
                       href={`/learn/${encodeURIComponent(item.id)}?path=${encodeURIComponent(selected.id)}`}
                     >
-                      Read lesson <span aria-hidden="true">→</span>
+                      {selected.pythonLab && item.id === "dsa-binary-search" ? "Open lesson and lab" : "Read lesson"} <span aria-hidden="true">→</span>
                     </Link>
                   </div>
-                  <span className="status">Lab coming later</span>
+                  <span className="status">{item.passed ? "Demonstrated" : item.attempts ? "Practicing" : item.read ? "Read" : selected.pythonLab && item.id === "dsa-binary-search" ? "Python lab" : "Ready to read"}</span>
                 </article>
               ))}
             </div>
-            <p className="footnote">
-              Your path uses the curated catalog. Practical labs and
-              evidence-based recommendations are not available yet.
-            </p>
+            {selected.assessment && (
+              <section aria-label="Latest practice assessment">
+                <h2>Binary search {selected.assessment.stage}</h2>
+                <p>{selected.assessment.recommendation}</p>
+              </section>
+            )}
           </section>
         ) : (
           <>
@@ -502,14 +538,12 @@ export default function Home() {
                         onClick={() => openPath(p.id)}
                       >
                         <span className="path-symbol">
-                          {p.domain === "dsa" ? "{ }" : "go"}
+                          {p.domain === "dsa" ? "{ }" : p.domain === "go" ? "go" : "k8s"}
                         </span>
                         <span>
                           <strong>{p.goal}</strong>
                           <small>
-                            {p.domain === "dsa"
-                              ? "Data structures & algorithms"
-                              : "Go backend"}{" "}
+                            {domainLabels[p.domain]}{" "}
                             · {p.minutesPerDay} min/day
                           </small>
                         </span>
@@ -566,14 +600,13 @@ export default function Home() {
                     the catalog
                   </span>
                 </article>
-                <article className="muted">
+                <article>
                   <div className="catalog-tag">KUBERNETES</div>
                   <h3>Understand the system.</h3>
                   <p>
-                    A guided troubleshooting environment is planned for a later
-                    milestone.
+                    Learn how workloads use configuration and how readiness changes traffic.
                   </p>
-                  <span>Not available yet</span>
+                  <span>{catalog.filter((c) => c.domain === "k8s").length} lessons in the catalog</span>
                 </article>
               </div>
             </section>

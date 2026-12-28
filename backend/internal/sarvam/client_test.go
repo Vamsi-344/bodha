@@ -55,6 +55,30 @@ func TestContracts(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestTutorSeparatesInstructionsFromQuestion(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Fatal(err)
+		}
+		if len(request.Messages) != 2 || request.Messages[0].Role != "system" || request.Messages[0].Content != "Guide the learner" || request.Messages[1].Role != "user" || request.Messages[1].Content != "How do I start?" {
+			t.Errorf("unexpected messages: %#v", request.Messages)
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"Consider the input."}}]}`))
+	}))
+	defer server.Close()
+	client := Client{BaseURL: server.URL, APIKey: "test-key"}
+	got, err := client.Tutor(context.Background(), "Guide the learner", "How do I start?")
+	if err != nil || got != "Consider the input." {
+		t.Fatalf("Tutor: %q, %v", got, err)
+	}
+}
 func TestErrors(t *testing.T) {
 	for _, status := range []int{402, 429, 503} {
 		t.Run(http.StatusText(status), func(t *testing.T) {

@@ -14,6 +14,7 @@ import (
 	"bodha/backend/internal/catalog"
 	"bodha/backend/internal/httpapi"
 	"bodha/backend/internal/runnerclient"
+	"bodha/backend/internal/sarvam"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -64,6 +65,9 @@ func main() {
 		}
 	}
 	s := httpapi.Server{DB: db, Catalog: cat, Origin: origin, Secure: secure}
+	if key := os.Getenv("SARVAM_API_KEY"); key != "" {
+		s.Mentor = sarvam.Client{BaseURL: "https://api.sarvam.ai", APIKey: key}
+	}
 	if socket := os.Getenv("BODHA_RUNNER_SOCKET"); socket != "" {
 		client, err := runnerclient.New(socket)
 		if err != nil {
@@ -71,6 +75,7 @@ func main() {
 		}
 		s.Terminal = client
 		s.Workspace = client
+		s.Assessment = client
 	}
 	addr := "127.0.0.1:8080"
 	if port := os.Getenv("PORT"); port != "" {

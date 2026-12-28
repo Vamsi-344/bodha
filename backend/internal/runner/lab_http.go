@@ -77,6 +77,7 @@ func LabHandler(runtime LabRuntime) http.Handler {
 	}
 	mux.Handle("/v1/file/", guard(workspace))
 	mux.Handle("/v1/terminal", guard(terminal))
+	mux.Handle("POST /v1/validate", guard(assessmentHandler(runtime)))
 	mux.Handle("/", Handler(runtime))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Origin") != "" {

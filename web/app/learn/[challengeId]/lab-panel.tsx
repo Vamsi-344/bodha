@@ -1,6 +1,7 @@
 "use client";
 
 import dynamic from "next/dynamic";
+import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import "@xterm/xterm/css/xterm.css";
 
@@ -22,6 +23,16 @@ const Editor = dynamic(
 
 type Lab = { id: string; state: string; generation: number; pathId: string; challengeId: string };
 type FileData = { path: string; content: string; revision: string };
+type Assessment = { id: string; status: "passed" | "failed"; checks: { id: string; passed: boolean }[]; recommendation: string };
+const checkNames: Record<string, string> = {
+  middle: "Find a middle value",
+  empty: "Handle an empty array",
+  single: "Handle a single value",
+  first: "Find the first value",
+  last: "Find the last value",
+  absent: "Handle a missing target",
+};
+
 type ApiError = Error & { status?: number };
 
 function readSession(key: string): string | null {
@@ -137,7 +148,7 @@ function TerminalPane({ lab, csrf }: { lab: Lab; csrf: string }) {
   return <section className="practice-terminal"><div className="practice-bar"><h3>Terminal</h3><span aria-live="polite">{status}</span>{status !== "Connecting terminal…" && status !== "Terminal connected" ? <button type="button" onClick={() => { setStatus("Connecting terminal…"); setAttempt((value) => value + 1); }}>Reconnect</button> : null}</div><div ref={element} className="terminal-screen" aria-label="Lab terminal" /></section>;
 }
 
-export default function LabPanel({ pathId, challengeId }: { pathId: string; challengeId: string }) {
+export default function LabPanel({ pathId, challengeId, pythonLab }: { pathId: string; challengeId: string; pythonLab: boolean }) {
   const [lab, setLab] = useState<Lab | null>(null);
   const [csrf, setCsrf] = useState("");
   const [file, setFile] = useState<FileData | null>(null);
@@ -146,6 +157,8 @@ export default function LabPanel({ pathId, challengeId }: { pathId: string; chal
   const [busy, setBusy] = useState(false);
   const [restoring, setRestoring] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const [assessment, setAssessment] = useState<{ revision: string; result: Assessment } | null>(null);
   const [conflict, setConflict] = useState(false);
   const [fileGeneration, setFileGeneration] = useState<number | null>(null);
   const polls = useRef(0);
@@ -156,14 +169,17 @@ export default function LabPanel({ pathId, challengeId }: { pathId: string; chal
   const labId = lab?.id;
   const generation = lab?.generation;
   const storageKey = `bodha:lab:${pathId}:${challengeId}`;
+  const draftKey = `${storageKey}:draft:${labId}:${generation}`;
+  const currentResult = ready && fileGeneration === generation && file?.revision === assessment?.revision && content === file?.content ? assessment?.result : null;
 
   function edit(value: string) {
     setContent(value);
+    if (file && !conflict) writeSession(draftKey, value === file.content ? null : JSON.stringify({ revision: file.revision, content: value }));
     if (!lab || Date.now() - lastEditorActivity.current < 30000) return;
     lastEditorActivity.current = Date.now();
     void api(`/labs/${encodeURIComponent(lab.id)}/activity`, {
       method: "POST", headers: { "X-CSRF-Token": csrf }, body: "{}",
-    }).catch(() => setMessage("Could not refresh lab activity. Save your work and reconnect."));
+    }).catch(() => setMessage((current) => current || "Could not refresh lab activity. Save your work and reconnect."));
   }
 
   useEffect(() => {
@@ -237,10 +253,35 @@ export default function LabPanel({ pathId, challengeId }: { pathId: string; chal
     if (!ready || !labId || generation === undefined) return;
     const controller = new AbortController();
     api<FileData>(`/labs/${encodeURIComponent(labId)}/files/solution.py`, { signal: controller.signal })
-      .then((next) => { setFile(next); setContent(next.content); setFileGeneration(generation); setConflict(false); })
+      .then((next) => {
+        const raw = readSession(draftKey);
+        let draft: { revision: string; content: string } | null = null;
+        if (raw) {
+          try {
+            const stored = JSON.parse(raw);
+            if (typeof stored?.revision === "string" && typeof stored?.content === "string") draft = stored;
+          } catch { /* Ignore malformed browser storage. */ }
+        }
+        setFile(next);
+        setContent(draft?.content ?? next.content);
+        setFileGeneration(generation);
+        const conflict = !!draft && draft.revision !== next.revision && draft.content !== next.content;
+        setConflict(conflict);
+        if (conflict) setMessage("The saved file changed in another tab. Copy your draft before reloading the file.");
+      })
       .catch(() => { if (!controller.signal.aborted) setMessage("Could not load the exercise file."); });
     return () => controller.abort();
-  }, [labId, generation, ready]);
+  }, [labId, generation, ready, draftKey]);
+
+  const revision = file?.revision;
+  useEffect(() => {
+    if (!ready || !labId || fileGeneration !== generation || !revision) return;
+    const controller = new AbortController();
+    api<Assessment>(`/labs/${encodeURIComponent(labId)}/assessment?revision=${encodeURIComponent(revision)}`, { signal: controller.signal })
+      .then((result) => { if (!controller.signal.aborted) setAssessment({ revision, result }); })
+      .catch(() => { /* A saved file may not have an assessment yet. */ });
+    return () => controller.abort();
+  }, [ready, labId, fileGeneration, generation, revision]);
 
   useEffect(() => {
     if (!ready || !labId) return;
@@ -261,25 +302,53 @@ export default function LabPanel({ pathId, challengeId }: { pathId: string; chal
     return () => { controller.abort(); clearTimeout(timer); };
   }, [ready, labId, generation]);
 
+  async function saveRevision(lab: Lab, file: FileData) {
+    if (content === file.content) return file;
+    const next = await api<FileData>(`/labs/${encodeURIComponent(lab.id)}/files/solution.py`, {
+      method: "PUT",
+      headers: { "X-CSRF-Token": csrf },
+      body: JSON.stringify({ content, revision: file.revision }),
+    });
+    setFile(next);
+    writeSession(draftKey, null);
+    return next;
+  }
+
   async function save() {
-    if (!lab || !file) return;
-    const submitted = content;
+    if (!lab || !file || conflict) return;
     setSaving(true);
+    setAssessment(null);
     setMessage("");
     setConflict(false);
     try {
-      const next = await api<FileData>(`/labs/${encodeURIComponent(lab.id)}/files/solution.py`, {
-        method: "PUT",
-        headers: { "X-CSRF-Token": csrf },
-        body: JSON.stringify({ content: submitted, revision: file.revision }),
-      });
-      setFile(next);
+      await saveRevision(lab, file);
       setMessage("Saved.");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Could not save the file.");
       if ((error as ApiError)?.status === 409) setConflict(true);
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function checkSolution() {
+    if (!lab || !file || conflict || checking || saving) return;
+    setChecking(true);
+    setAssessment(null);
+    setMessage("");
+    try {
+      const saved = await saveRevision(lab, file);
+      const result = await api<Assessment>(`/labs/${encodeURIComponent(lab.id)}/validate`, {
+        method: "POST",
+        headers: { "X-CSRF-Token": csrf },
+        body: JSON.stringify({ workspaceRevision: saved.revision }),
+      });
+      setAssessment({ revision: saved.revision, result });
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "The check could not run.");
+      if ((error as ApiError)?.status === 409) setConflict(true);
+    } finally {
+      setChecking(false);
     }
   }
 
@@ -290,6 +359,7 @@ export default function LabPanel({ pathId, challengeId }: { pathId: string; chal
       const next = await api<FileData>(`/labs/${encodeURIComponent(lab.id)}/files/solution.py`);
       setFile(next);
       setContent(next.content);
+      writeSession(draftKey, null);
       setConflict(false);
       setMessage("File reloaded.");
     } catch (error) {
@@ -302,6 +372,7 @@ export default function LabPanel({ pathId, challengeId }: { pathId: string; chal
   async function changeLab(action: "reset" | "stop") {
     if (!lab || !window.confirm(action === "reset" ? "Reset the lab and discard its files?" : "Stop the lab and discard its files?")) return;
     setBusy(true);
+    setAssessment(null);
     setMessage("");
     try {
       const next = await api<Lab>(`/labs/${encodeURIComponent(lab.id)}/${action}`, {
@@ -309,6 +380,7 @@ export default function LabPanel({ pathId, challengeId }: { pathId: string; chal
         headers: { "X-CSRF-Token": csrf },
         body: "{}",
       });
+      writeSession(draftKey, null);
       polls.current = 0;
       setLab(next);
     } catch (error) {
@@ -337,14 +409,45 @@ export default function LabPanel({ pathId, challengeId }: { pathId: string; chal
     <aside className={`workspace-lab${ready ? " practice-live" : ""}`} aria-label="Practice lab">
       <h2>Practice</h2>
       {!supported && <p>Practice is not available for this lesson yet.</p>}
-      {supported && !lab && <><p>Start an isolated lab to edit and run your solution.</p><button className="primary" type="button" disabled={busy || restoring} onClick={start}>{restoring ? "Checking…" : busy ? "Starting…" : "Start lab"}</button></>}
+      {supported && !pythonLab && <p>The Python lab is available in the private preview.</p>}
+      {supported && pythonLab && !lab && <><p>Start an isolated lab to edit and run your solution.</p><button className="primary" type="button" disabled={busy || restoring} onClick={start}>{restoring ? "Checking…" : busy ? "Starting…" : "Start lab"}</button></>}
       {lab && !ready && <p aria-live="polite">{["QUEUED", "PROVISIONING", "RESETTING", "STOPPING"].includes(lab.state) ? "Preparing your lab…" : `Lab ${lab.state.toLowerCase()}.`}</p>}
       {lab && !ready && message && ["QUEUED", "PROVISIONING", "RESETTING", "STOPPING"].includes(lab.state) && <button type="button" disabled={busy} onClick={retryStatus}>Retry status</button>}
       {lab && ["STOPPED", "EXPIRED", "FAILED"].includes(lab.state) && <button type="button" className="primary" onClick={() => { writeSession(storageKey, null); writeSession(`${storageKey}:request`, null); key.current = null; setLab(null); setFile(null); setMessage(""); }}>Start another lab</button>}
-      {lab && ready && <div className="practice-actions"><button type="button" disabled={busy} onClick={() => changeLab("reset")}>Reset lab</button><button type="button" disabled={busy} onClick={() => changeLab("stop")}>Stop lab</button></div>}
-      {ready && file && fileGeneration === lab?.generation && <section className="practice-editor"><div className="practice-bar"><h3>solution.py</h3><div>{conflict && <button type="button" disabled={saving} onClick={reloadFile}>Reload</button>} <button type="button" disabled={saving || content === file.content} onClick={save}>{saving ? "Saving…" : "Save"}</button></div></div><Editor height="280px" language="python" value={content} onChange={(value) => edit(value ?? "")} options={{ minimap: { enabled: false }, fontSize: 13, scrollBeyondLastLine: false, automaticLayout: true }} /></section>}
+      {lab && ready && <div className="practice-actions"><button type="button" disabled={busy || checking} onClick={() => changeLab("reset")}>Reset lab</button><button type="button" disabled={busy || checking} onClick={() => changeLab("stop")}>Stop lab</button></div>}
+      {ready && file && fileGeneration === generation && (
+        <section className="practice-editor">
+          <div className="practice-bar">
+            <h3>solution.py</h3>
+            <div>
+              {conflict && <button type="button" disabled={saving || checking} onClick={reloadFile}>Reload file</button>}
+              <button type="button" disabled={busy || saving || checking || conflict || content === file.content} onClick={save}>
+                {saving ? "Saving…" : "Save"}
+              </button>
+              <button type="button" disabled={busy || saving || checking || conflict} onClick={checkSolution}>
+                {checking ? "Checking…" : content === file.content ? "Check solution" : "Save and check"}
+              </button>
+            </div>
+          </div>
+          <Editor height="280px" language="python" value={content} onChange={(value) => edit(value ?? "")} options={{ minimap: { enabled: false }, fontSize: 13, scrollBeyondLastLine: false, automaticLayout: true, readOnly: saving || checking || busy }} />
+          {checking && <p role="status">Checking your saved solution…</p>}
+          {currentResult && (
+            <section aria-label="Last checked revision" aria-live="polite">
+              <h3>{currentResult.status === "passed" ? "All checks passed" : "Some checks need work"}</h3>
+              <ul>{currentResult.checks.map((check) => (
+                <li key={check.id}>{checkNames[check.id]} · {check.passed ? "Passed" : "Needs work"}</li>
+              ))}</ul>
+              <p>{currentResult.recommendation}</p>
+              {currentResult.status === "passed" && (
+                <Link href={`/learn/dsa-boundary-search?path=${encodeURIComponent(pathId)}`}>Open the next lesson</Link>
+              )}
+            </section>
+          )}
+          {message && <p className="practice-message" role="status">{message}</p>}
+        </section>
+      )}
       {ready && csrf && lab && <TerminalPane lab={lab} csrf={csrf} />}
-      {message && <p className="practice-message" role="status">{message}</p>}
+      {message && !(ready && file && fileGeneration === generation) && <p className="practice-message" role="status">{message}</p>}
     </aside>
   );
 }
